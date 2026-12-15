@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""claude-matrix: launch Claude Code with the zekker6 Matrix channel bound to a per-project room.
+
+Usage:
+  claude-matrix [--room <!id:server|#alias:server>] [--new-room] [--list] [claude args...]
+
+  (no flag)    use the room mapped to this project; create one if none exists
+  --room X     adopt an existing (unencrypted) room for this project and save the mapping
+  --new-room   create a fresh room for this project, replacing the mapping
+  --list       print project -> room mappings and exit
+
+  [claude args...] are passed through to `claude` unchanged, e.g.
+  `claude-matrix --worktree --tmux` (Claude's --tmux requires --worktree).
+
+The project is the git toplevel of the cwd (or the cwd itself outside a repo).
+Created rooms are room version 12, private, unencrypted, and every user in
+access.json `allowedUsers` is invited and listed in `additional_creators`.
+
+Space support: set MATRIX_SPACE_ID (room id or #alias) in .env or the
+environment. New rooms are created inside that space, and the mapped room is
+linked into it on every launch (idempotent). The bot must be a member of the
+space with power to send m.space.child; linking failures only warn.
+"""
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+CHANNELS_DIR = Path(os.environ.get("MATRIX_CHANNELS_DIR", Path.home() / ".claude/channels/matrix"))
+ROOMS_FILE = CHANNELS_DIR / "rooms.json"
+PLUGIN_DIR = Path(os.environ.get(
+    "CLAUDE_MATRIX_PLUGIN_DIR",
+    Path(__file__).resolve().parent.parent / "plugins/matrix-channel",
+))
+CHANNEL_SPEC = "plugin:matrix@inline"
+
+
+def die(msg: str) -> None:
+    print(f"claude-matrix: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def load_env() -> dict:
+    env = {}
+    path = CHANNELS_DIR / ".env"
+    if path.exists():
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip()
+    env["MATRIX_SPACE_ID"] = os.environ.get("MATRIX_SPACE_ID") or env.get("MATRIX_SPACE_ID")
+    for k in ("MATRIX_HOMESERVER_URL", "MATRIX_ACCESS_TOKEN", "MATRIX_BOT_USER_ID"):
+        env[k] = os.environ.get(k) or env.get(k)
+        if not env[k]:
+            die(f"{k} not set (expected in {path})")
+    return env
+
+
+def load_owners() -> list:
+    try:
+        users = json.loads((CHANNELS_DIR / "access.json").read_text()).get("allowedUsers", [])
+    except (OSError, ValueError):
+        users = []
+    if not users:
+        die(f"no allowedUsers in {CHANNELS_DIR / 'access.json'}")
+    return users
+
+
+class Matrix:
+    def __init__(self, env: dict):
+        self.base = env["MATRIX_HOMESERVER_URL"].rstrip("/") + "/_matrix/client/v3"
+        self.token = env["MATRIX_ACCESS_TOKEN"]
+        self.bot = env["MATRIX_BOT_USER_ID"]
+        self.server = self.bot.split(":", 1)[1]
+
+    def call(self, method: str, path: str, body=None, ok404=False, soft=False):
+        req = urllib.request.Request(
+            self.base + path,
+            method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            if ok404 and e.code == 404:
+                return None
+            detail = e.read().decode(errors="replace")[:300]
+            msg = f"{method} {path.split('?')[0]} -> HTTP {e.code}: {detail}"
+        except urllib.error.URLError as e:
+            msg = f"{method} {path} failed: {e.reason}"
+        if soft:
+            print(f"claude-matrix: warning: {msg}", file=sys.stderr)
+            return None
+        die(msg)
+
+    @staticmethod
+    def q(s: str) -> str:
+        return urllib.parse.quote(s, safe="")
+
+    def resolve(self, room: str) -> str:
+        if room.startswith("#"):
+            return self.call("GET", f"/directory/room/{self.q(room)}")["room_id"]
+        if not room.startswith("!"):
+            die(f"not a room id or alias: {room}")
+        return room
+
+    def join(self, room_id: str) -> None:
+        self.call("POST", f"/join/{self.q(room_id)}", {})
+
+    def encrypted(self, room_id: str) -> bool:
+        return self.call("GET", f"/rooms/{self.q(room_id)}/state/m.room.encryption/", ok404=True) is not None
+
+    def membership(self, room_id: str, user: str):
+        ev = self.call("GET", f"/rooms/{self.q(room_id)}/state/m.room.member/{self.q(user)}", ok404=True)
+        return ev.get("membership") if ev else None
+
+    def link_to_space(self, space_id: str, room_id: str) -> None:
+        """Make room_id a child of space_id (and record the parent), skipping events already present."""
+        via = {"via": [self.server]}
+        child_path = f"/rooms/{self.q(space_id)}/state/m.space.child/{self.q(room_id)}"
+        child = self.call("GET", child_path, ok404=True, soft=True)
+        if not (child and child.get("via")):
+            if self.call("PUT", child_path, via, soft=True) is not None:
+                print(f"claude-matrix: added {room_id} to space {space_id}", file=sys.stderr)
+        parent_path = f"/rooms/{self.q(room_id)}/state/m.space.parent/{self.q(space_id)}"
+        parent = self.call("GET", parent_path, ok404=True, soft=True)
+        if not (parent and parent.get("via")):
+            self.call("PUT", parent_path, {**via, "canonical": True}, soft=True)
+
+    def create(self, project: Path, owners: list, space_id=None) -> str:
+        body = {
+            "room_version": "12",
+            "preset": "private_chat",
+            "name": f"Claude: {project.name}",
+            "topic": f"Claude Code channel for {project}",
+            "invite": owners,
+            "creation_content": {"additional_creators": owners},
+        }
+        if space_id:
+            body["initial_state"] = [{
+                "type": "m.space.parent",
+                "state_key": space_id,
+                "content": {"via": [self.server], "canonical": True},
+            }]
+        return self.call("POST", "/createRoom", body)["room_id"]
+
+
+def project_dir() -> Path:
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True)
+        return Path(top.stdout.strip()).resolve()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return Path.cwd().resolve()
+
+
+def load_rooms() -> dict:
+    try:
+        return json.loads(ROOMS_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_rooms(rooms: dict) -> None:
+    CHANNELS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = ROOMS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rooms, indent=2) + "\n")
+    tmp.chmod(0o600)
+    tmp.replace(ROOMS_FILE)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    room_arg, new_room = None, False
+    while args and args[0] in ("--room", "--new-room", "--list"):
+        flag = args.pop(0)
+        if flag == "--list":
+            for path, info in sorted(load_rooms().items()):
+                print(f"{info['room_id']}  {path}")
+            return
+        if flag == "--new-room":
+            new_room = True
+        else:
+            if not args:
+                die("--room needs a value")
+            room_arg = args.pop(0)
+
+    if not (PLUGIN_DIR / ".mcp.json").exists():
+        die(f"plugin not found at {PLUGIN_DIR} (set CLAUDE_MATRIX_PLUGIN_DIR)")
+
+    env = load_env()
+    mx = Matrix(env)
+    space_id = None
+    if env["MATRIX_SPACE_ID"]:
+        space_id = mx.resolve(env["MATRIX_SPACE_ID"])
+        mx.call("POST", f"/join/{mx.q(space_id)}", {}, soft=True)  # accept a pending invite to the space
+    owners = load_owners()
+    project = project_dir()
+    rooms = load_rooms()
+    key = str(project)
+
+    if room_arg:
+        room_id = mx.resolve(room_arg)
+        mx.join(room_id)
+        print(f"claude-matrix: adopted {room_id} for {project}", file=sys.stderr)
+    elif new_room or key not in rooms:
+        room_id = mx.create(project, owners, space_id)
+        print(f"claude-matrix: created {room_id} (v12) for {project}; invited {', '.join(owners)}", file=sys.stderr)
+    else:
+        room_id = rooms[key]["room_id"]
+        mx.join(room_id)  # idempotent; accepts a pending invite after a rejoin
+
+    if mx.encrypted(room_id):
+        die(f"{room_id} has E2EE enabled; the Matrix channel plugin only supports unencrypted rooms")
+
+    if space_id:
+        mx.link_to_space(space_id, room_id)
+
+    for user in owners:  # re-invite owners who left so the room stays reachable
+        if mx.membership(room_id, user) not in ("join", "invite"):
+            mx.call("POST", f"/rooms/{mx.q(room_id)}/invite", {"user_id": user})
+
+    if rooms.get(key, {}).get("room_id") != room_id:
+        rooms[key] = {"room_id": room_id, "name": project.name}
+        save_rooms(rooms)
+
+    env = dict(os.environ, MATRIX_ROOM_IDS=room_id)
+    env.pop("MATRIX_SPACE_ID", None)
+    env.pop("MATRIX_THREADS", None)
+    env.pop("MATRIX_THREAD_ROOT_ROOM_ID", None)
+    cmd = ["claude", "--plugin-dir", str(PLUGIN_DIR), "--dangerously-load-development-channels", CHANNEL_SPEC, *args]
+    os.execvpe("claude", cmd, env)
+
+
+if __name__ == "__main__":
+    main()

@@ -2,7 +2,7 @@
 
 A [Claude Code channel plugin](https://code.claude.com/docs/en/channels-reference) that connects Claude to Matrix rooms. Messages from allowed Matrix users are forwarded to Claude, and Claude can reply and react directly in Matrix.
 
-> This is a fork of [zekker6/claude-code-channel-matrix](https://github.com/zekker6/claude-code-channel-matrix). It adds automatic Markdown rendering, read receipts, [subagent threads](#subagent-threads), and exiting when the parent Claude session goes away. Upstream changes are merged from `upstream/master` into `main`.
+> This is a fork of [zekker6/claude-code-channel-matrix](https://github.com/zekker6/claude-code-channel-matrix). It adds automatic Markdown rendering, read receipts, [subagent threads](#subagent-threads), exiting when the parent Claude session goes away, and a [room-per-project launcher](#launcher-one-room-per-project-binclaude-matrix) with Matrix space support. Upstream changes are merged from `upstream/master` into `main`.
 
 ## How it works
 
@@ -47,6 +47,35 @@ claude --dangerously-load-development-channels plugin:matrix@claude-code-channel
 ```
 
 > To use the original upstream plugin instead, add `zekker6/claude-code-channel-matrix` as the marketplace.
+
+## Launcher: one room per project (`bin/claude-matrix`)
+
+`bin/claude-matrix` is a small Python launcher, standard library only. It starts Claude Code with this plugin bound to a dedicated Matrix room for the current project, so the plugin doesn't have to be installed at user scope. Installing it there would make it start in every session and sync every room.
+
+```bash
+alias claude-matrix=~/Code/claude-code-channel-matrix/bin/claude-matrix   # e.g. in ~/.bashrc
+
+claude-matrix                     # use (or create) this project's room
+claude-matrix --room '#ops:example.com'   # adopt an existing unencrypted room for this project
+claude-matrix --new-room          # create a fresh room, replacing the mapping
+claude-matrix --list              # show project -> room mappings
+claude-matrix --worktree --tmux   # anything else is passed through to `claude`
+```
+
+- **Project:** the git toplevel of the current directory, or the directory itself outside a repo. Mappings are stored in `~/.claude/channels/matrix/rooms.json`.
+- **New rooms:** room version 12, private, unencrypted (the plugin doesn't support E2EE). Every user in `access.json` `allowedUsers` is invited and listed in `additional_creators`, so they have full control alongside the bot. Owners who have left are re-invited on launch.
+- **Launch:** runs `claude --plugin-dir <repo>/plugins/matrix-channel --dangerously-load-development-channels plugin:matrix@inline` with `MATRIX_ROOM_IDS` set to the project's room. Set `CLAUDE_MATRIX_PLUGIN_DIR` to use a different plugin directory.
+- **Credentials:** read from the same `~/.claude/channels/matrix/.env` the plugin uses.
+
+### Spaces
+
+Set `MATRIX_SPACE_ID` (a room ID or `#alias`) in `.env` to keep project rooms in a Matrix space:
+
+```
+MATRIX_SPACE_ID=!yourspace:example.com
+```
+
+New rooms are created with an `m.space.parent` event pointing at the space. On every launch, the project's room is also added to the space (`m.space.child`) if it isn't there already, so existing rooms get adopted too. The bot must be a member of the space with power to send `m.space.child`. The simplest way to get that is to have the bot create the space with your user in `additional_creators`. If linking fails, the launcher prints a warning and starts anyway.
 
 ## Configuration
 
