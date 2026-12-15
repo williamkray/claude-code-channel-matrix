@@ -297,6 +297,7 @@ import {
   parseSyncEvents,
   parseSyncInvites,
   buildMessageBody,
+  markdownToHtml,
   buildReactionBody,
   buildThreadRootBody,
   nextTxnId,
@@ -622,6 +623,40 @@ describe('buildMessageBody', () => {
     expect(body.body).toBe('hello')
     expect(body.format).toBe('org.matrix.custom.html')
     expect(body.formatted_body).toBe('<b>hello</b>')
+  })
+})
+
+describe('markdownToHtml', () => {
+  test('returns undefined for plain text', () => {
+    expect(markdownToHtml('hello there')).toBeUndefined()
+    expect(markdownToHtml('a & b')).toBeUndefined()
+  })
+
+  test('renders inline formatting, lists and code blocks', () => {
+    const html = markdownToHtml('**bold** and `code`\n\n- one\n- two\n\n```ts\nlet a = 1\n```')!
+    expect(html).toContain('<strong>bold</strong>')
+    expect(html).toContain('<code>code</code>')
+    expect(html).toContain('<li>one</li>')
+    expect(html).toContain('<pre><code class="language-ts">let a = 1')
+  })
+
+  test('escapes raw HTML instead of passing it through', () => {
+    const html = markdownToHtml('use `x` with List<String> <script>alert(1)</script>')!
+    expect(html).toContain('List&lt;String&gt;')
+    expect(html).not.toContain('<script>')
+  })
+
+  test('turns single newlines in paragraphs into <br>', () => {
+    expect(markdownToHtml('line **one**\nline two')).toBe('<p>line <strong>one</strong><br>\nline two</p>')
+  })
+})
+
+describe('buildMessageBody markdown', () => {
+  test('auto-renders markdown when no html is given', () => {
+    const body = buildMessageBody('**hi**', undefined)
+    expect(body.body).toBe('**hi**')
+    expect(body.format).toBe('org.matrix.custom.html')
+    expect(body.formatted_body).toBe('<p><strong>hi</strong></p>')
   })
 })
 
