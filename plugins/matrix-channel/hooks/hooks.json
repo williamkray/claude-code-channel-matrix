@@ -12,6 +12,11 @@
         "hooks": [{ "type": "command", "command": "bun \"${CLAUDE_PLUGIN_ROOT}/hooks/subagent.ts\"", "timeout": 15 }]
       }
     ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "bun \"${CLAUDE_PLUGIN_ROOT}/hooks/turn-end.ts\"", "timeout": 10 }]
+      }
+    ],
     "SubagentStop": [
       {
         "hooks": [{ "type": "command", "command": "bun \"${CLAUDE_PLUGIN_ROOT}/hooks/subagent.ts\"", "timeout": 15 }]

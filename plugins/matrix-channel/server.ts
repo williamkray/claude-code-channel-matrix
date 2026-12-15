@@ -18,6 +18,7 @@ import {
   type WireFrame,
 } from './mux'
 import { markdownToHtml } from './format'
+import { registerSession, TURN_END_SIGNAL } from './turn-end'
 export { markdownToHtml }
 
 // ── Types ──────────────────────────────────────────────
@@ -1579,6 +1580,13 @@ if (import.meta.main) {
   process.stdin.on('close', shutdown)
   const parentPid = process.ppid
   setInterval(() => { if (process.ppid !== parentPid) shutdown() }, 5_000).unref()
+
+  // The plugin's Stop hook (hooks/turn-end.ts) signals us when this session's turn ends, so a turn that
+  // finished without calling `reply` (a reaction only, or no Matrix output at all) still clears typing.
+  process.on(TURN_END_SIGNAL, () => {
+    for (const roomId of typingController?.activeRooms() ?? []) typingController?.stop(roomId)
+  })
+  registerCleanup(registerSession(CHANNELS_DIR, parentPid, process.pid))
 
   console.error(`Matrix channel starting for ${config.botUserId}`)
   console.error(`Homeserver: ${config.homeserverUrl}`)

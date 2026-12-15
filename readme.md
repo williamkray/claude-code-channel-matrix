@@ -184,7 +184,7 @@ Stale prompts (no reaction within one hour) are forgotten, so a late reaction ca
 
 When a message is forwarded to Claude, the bot starts a Matrix typing notification in that room and keeps it alive until Claude replies. This gives you the standard "Claude is typing..." cue in Element (or any Matrix client) for the whole duration of a turn, so long-running tasks no longer look idle while Claude reads files, runs commands, and thinks.
 
-The indicator clears as soon as Claude's reply is sent, and also on a failed reply attempt so it can never get stuck on. As a backstop, each working session's lease expires after 10 minutes if its turn never produces a reply, and Matrix expires the notification automatically after 30 seconds without a refresh.
+The indicator clears as soon as Claude's reply is sent, and also on a failed reply attempt so it can never get stuck on. A plugin `Stop` hook also clears it when Claude's turn ends, so a turn that finishes with only a reaction, or with no Matrix output at all, doesn't leave the bot "typing". (The hook finds its session's server through `~/.claude/channels/matrix/sessions/<claude pid>.pid` and signals it with `SIGUSR2`; Linux only.) As a backstop, each working session's lease expires after 10 minutes, and Matrix expires the notification automatically after 30 seconds without a refresh.
 
 When multiple Claude Code sessions share a room (several mux clients, or multiple projects threaded into one anchor room), typing is reference-counted across them by the multiplexer owner. The indicator turns on when the first session starts working and turns off only when the last one finishes, so one session replying never clears another session's still-running turn.
 
