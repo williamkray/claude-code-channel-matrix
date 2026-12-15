@@ -2,20 +2,25 @@
 
 A [Claude Code channel plugin](https://code.claude.com/docs/en/channels-reference) that connects Claude to Matrix rooms. Messages from allowed Matrix users are forwarded to Claude, and Claude can reply and react directly in Matrix.
 
+> This is a fork of [zekker6/claude-code-channel-matrix](https://github.com/zekker6/claude-code-channel-matrix). It adds automatic Markdown rendering, read receipts, [subagent threads](#subagent-threads), and exiting when the parent Claude session goes away. Upstream changes are merged from `upstream/master` into `main`.
+
 ## How it works
 
 The plugin runs an MCP server that maintains a long-polling sync loop against the Matrix Client-Server API. On each sync cycle it:
 
 - Forwards incoming `m.text` and `m.image` messages from allowed senders to Claude as channel notifications
 - Auto-joins rooms when invited by an allowed user
+- Marks forwarded messages as read (read receipt + fully-read marker) so you can see Claude picked them up
 - Optionally reacts to forwarded messages with a configurable acknowledgment emoji
 - Supports per-project threading — each Claude Code session gets its own thread in a room
 - Relays Claude Code's tool permission prompts to Matrix so you can approve or deny remotely with a reaction
 - Shows a "typing" indicator in the room while Claude works on a message, so longer turns visibly signal progress
+- Renders Claude's Markdown replies as formatted HTML
+- Mirrors subagent activity into Matrix threads via plugin hooks (what ran, which model, and the result)
 
 Claude receives messages tagged with room ID, room name, sender, and event ID, and can respond using two tools:
 
-- **reply** — send a plain text or HTML message to a Matrix room
+- **reply** — send a message to a Matrix room. Markdown in `text` is rendered to HTML automatically; an explicit `html` argument overrides it
 - **react** — react to a specific message with an emoji
 
 ## Prerequisites
@@ -31,7 +36,7 @@ You need a Matrix bot account with an access token. To create one:
 Add the marketplace and install the plugin from within Claude Code:
 
 ```
-/plugin marketplace add zekker6/claude-code-channel-matrix
+/plugin marketplace add williamkray/claude-code-channel-matrix
 /plugin install matrix@claude-code-channel-matrix
 ```
 
@@ -41,7 +46,7 @@ Channel plugins that are not on the official approved allowlist require the `--d
 claude --dangerously-load-development-channels plugin:matrix@claude-code-channel-matrix
 ```
 
-> The plugin was submitted to official marketplace to review, instruction will be updated if it will be approved.
+> To use the original upstream plugin instead, add `zekker6/claude-code-channel-matrix` as the marketplace.
 
 ## Configuration
 
@@ -75,12 +80,11 @@ The allowlist is stored at `~/.claude/channels/matrix/access.json`:
 
 ```json
 {
-  "allowedUsers": ["@alice:example.com"],
-  "ackReaction": "👀"
+  "allowedUsers": ["@alice:example.com"]
 }
 ```
 
-Set `ackReaction` to an emoji string to have the bot react to every forwarded message, or `null` to disable.
+Every forwarded message gets a read receipt automatically. To also have the bot react to each forwarded message, set `ackReaction` to an emoji string (e.g. `"ackReaction": "👀"`). It is off by default.
 
 ## Per-project threading
 
@@ -157,7 +161,32 @@ When multiple Claude Code sessions share a room (several mux clients, or multipl
 
 No configuration is required and the behavior is always on.
 
-> **Scope:** this surfaces *that* Claude is working, not *what* it is doing. The channel protocol does not expose tool calls or reasoning to the plugin, so per-tool progress and reasoning narration are out of scope for this indicator.
+> **Scope:** this surfaces *that* Claude is working, not *what* it is doing. The channel protocol does not expose tool calls or reasoning to the plugin. Subagent activity is surfaced separately through [subagent threads](#subagent-threads).
+
+## Markdown formatting
+
+Claude writes Markdown, so the `reply` tool renders `text` to `org.matrix.custom.html` with Bun's built-in Markdown renderer (`Bun.markdown`). It covers bold/italic, inline and fenced code, lists, blockquotes, tables, strikethrough, and autolinks. The raw Markdown is kept as the plain-text `body` for clients that don't render HTML.
+
+- Raw HTML in the text is escaped rather than passed through, so text like `List<String>` shows up as written.
+- Single line breaks inside a paragraph become `<br>`, as chat users expect.
+- Messages with no formatting are sent as plain text with no `formatted_body`.
+- If the caller passes `html`, it is used as-is instead.
+
+## Read receipts
+
+When a message from an allowed sender is forwarded to Claude, the bot posts to `/rooms/{roomId}/read_markers`. That sets both the public `m.read` receipt and the `m.fully_read` marker on the event. You see the bot's read marker move as soon as Claude has the message, so no acknowledgment emoji is needed.
+
+## Subagent threads
+
+The plugin ships Claude Code [hooks](https://code.claude.com/docs/en/hooks) (`hooks/hooks.json` and `hooks/subagent.ts`). They post each subagent Claude spawns as a thread in the session's room. The threads are for display only, so you can see work happening; replies in them are not routed to the subagent.
+
+- **Start** (`PreToolUse` on `Agent`): a thread root such as "🤖 **Explore** · `haiku`" with the task description. It shows the requested model, or *default model* if none was requested. Agents spawned by another subagent are labelled as such.
+- **Foreground finish** (`PostToolUse`, status `completed`): the agent's report, truncated to about 3,500 characters, is posted in the thread. A footer shows the model it actually ran on, tokens, duration, and tool-call count, and the root gets a ✅ reaction.
+- **Background agents** (`PostToolUse`, status `async_launched`): "⏳ Running in background on `<model>`" is posted at launch. On `SubagentStop`, the report is posted and the root gets ✅. The report is taken from the agent's `SubagentHandback` message when there is one, otherwise from `last_assistant_message`.
+
+The hooks are active only when `MATRIX_ROOM_IDS` is set, and they post to the first room listed. They read credentials from the same `.env` file. They never block or fail a tool call: errors are logged to stderr and the hook exits 0. They cost no model tokens. Per-agent state is kept as one file per agent under `$CLAUDE_PLUGIN_DATA/subagent-threads/`, and stale entries are pruned after a day. A small `events.log` there records hook correlation IDs for debugging.
+
+Thread mode (`MATRIX_THREAD_ROOT_ROOM_ID`) is not supported, because Matrix threads can't be nested.
 
 ## Optional configuration
 
@@ -188,6 +217,10 @@ Or in `access.json`:
 }
 ```
 
+## Process lifecycle
+
+The plugin server exits when its parent Claude Code session goes away, either when stdin closes or when it is reparented, which a 5-second watchdog checks. Without this, a session that exits without signalling its MCP server would leave an orphaned multiplexer owner. That process holds `mux.lock` and silently stalls message delivery to every newer session. When the owner exits, a remaining client takes over and resumes from the saved sync token, so no messages are lost.
+
 ## Development
 
 Run tests from the plugin directory:
@@ -196,6 +229,8 @@ Run tests from the plugin directory:
 cd plugins/matrix-channel
 bun test
 ```
+
+If you run the tests from inside a channel session, unset the room variables first (`env -u MATRIX_ROOM_IDS bun test`). Otherwise the inherited environment breaks the `loadConfig` tests.
 
 For local testing without the marketplace, use `--plugin-dir`:
 
