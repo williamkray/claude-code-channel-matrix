@@ -882,6 +882,12 @@ async function matrixReply(
   return matrixSend(config, roomId, 'm.room.message', buildMessageBody(text, html, threadRootId))
 }
 
+/** matrix.to permalink to an event; `via` lets clients resolve room ids that carry no server part. */
+export function matrixToLink(roomId: string, eventId: string, botUserId: string): string {
+  const via = botUserId.slice(botUserId.indexOf(':') + 1)
+  return `https://matrix.to/#/${encodeURIComponent(roomId)}/${encodeURIComponent(eventId)}?via=${encodeURIComponent(via)}`
+}
+
 async function matrixReact(
   config: Config,
   roomId: string,
@@ -1049,7 +1055,9 @@ function createMcpServer(config: Config, threadRootByRoom: Map<string, string>):
         'Messages arrive as <channel source="matrix" room_id="!abc:domain" room_name="General" sender="@user:domain" event_id="$evt:domain">. ' +
         'Reply with the reply tool (pass room_id). React with the react tool (pass room_id, event_id, emoji). ' +
         'When a message contains an image file path, use the Read tool to view it before responding. ' +
-        'Threading is handled automatically - replies are routed to the correct thread.',
+        'Threading is handled automatically - replies are routed to the correct thread. ' +
+        'When you answer a channel message, the reply (or reaction) IS your response: do not repeat or summarize it in the terminal. ' +
+        'End the turn with only the matrix.to link returned by the tool as your terminal output.',
     },
   )
 
@@ -1111,21 +1119,22 @@ function createMcpServer(config: Config, threadRootByRoom: Map<string, string>):
           return { content: [{ type: 'text', text: 'Missing required arguments: room_id and text' }], isError: true }
         }
         const threadRootId = threadRootByRoom.get(args.room_id)
+        let eventId: string
         try {
-          await matrixReply(config, args.room_id, args.text, args.html, threadRootId)
+          eventId = await matrixReply(config, args.room_id, args.text, args.html, threadRootId)
         } finally {
           // The turn produced output (or the send failed) - release this room's typing lease either
           // way, so a failed reply can't leave the indicator stuck on until the safety cap.
           typingController?.stop(args.room_id)
         }
-        return { content: [{ type: 'text', text: 'sent' }] }
+        return { content: [{ type: 'text', text: `sent: ${matrixToLink(args.room_id, eventId, config.botUserId)}` }] }
       }
       case 'react': {
         if (!args.room_id || !args.event_id || !args.emoji) {
           return { content: [{ type: 'text', text: 'Missing required arguments: room_id, event_id, and emoji' }], isError: true }
         }
         await matrixReact(config, args.room_id, args.event_id, args.emoji)
-        return { content: [{ type: 'text', text: 'reacted' }] }
+        return { content: [{ type: 'text', text: `reacted: ${matrixToLink(args.room_id, args.event_id, config.botUserId)}` }] }
       }
       default:
         throw new Error(`Unknown tool: ${req.params.name}`)

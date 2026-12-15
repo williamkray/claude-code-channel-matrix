@@ -1748,3 +1748,13 @@ describe('ClientTypingController', () => {
     ])
   })
 })
+
+describe('matrixToLink', () => {
+  test('builds an encoded matrix.to permalink with via from the bot server', async () => {
+    const { matrixToLink } = await import('./server')
+    expect(matrixToLink('!abc:example.com', '$evt-1', '@bot:mssj.me'))
+      .toBe('https://matrix.to/#/!abc%3Aexample.com/%24evt-1?via=mssj.me')
+    expect(matrixToLink('!Xyz', '$e', '@bot:host.example:8448'))
+      .toBe('https://matrix.to/#/!Xyz/%24e?via=host.example%3A8448')
+  })
+})

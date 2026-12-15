@@ -23,6 +23,8 @@ Claude receives messages tagged with room ID, room name, sender, and event ID, a
 - **reply** — send a message to a Matrix room. Markdown in `text` is rendered to HTML automatically; an explicit `html` argument overrides it
 - **react** — react to a specific message with an emoji
 
+Both tools return a `matrix.to` permalink to the event (the sent message, or the message reacted to). The MCP instructions tell Claude to end a channel-driven turn with just that link in the terminal instead of repeating the reply, which avoids paying for the same answer twice and lets you click through to the message from your terminal.
+
 ## Prerequisites
 
 You need a Matrix bot account with an access token. To create one:
