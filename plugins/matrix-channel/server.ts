@@ -483,6 +483,60 @@ export function buildSyncUrl(homeserverUrl: string, since: string | null): strin
 /** Cache of room ID → human-readable name, persisted across sync batches. */
 export const roomNameCache = new Map<string, string>()
 
+/** Convert raw m.room.message timeline events for one room into SyncEvents (non-messages skipped). */
+export function parseTimelineEvents(roomId: string, roomName: string, rawEvents: any[]): SyncEvent[] {
+  const out: SyncEvent[] = []
+  for (const event of rawEvents) {
+    if (event.type !== 'm.room.message') continue
+
+    const relatesTo = event.content?.['m.relates_to']
+    const threadRootId = relatesTo?.rel_type === 'm.thread' ? relatesTo.event_id : null
+
+    const msgtype = event.content?.msgtype
+    if (msgtype === 'm.text') {
+      out.push({
+        type: 'text',
+        roomId,
+        roomName,
+        sender: event.sender,
+        eventId: event.event_id,
+        threadRootId,
+        body: event.content.body,
+      })
+    } else if (msgtype === 'm.image') {
+      if (!event.content.url) {
+        if (event.content.file) {
+          console.error(`Skipping encrypted image (E2EE not supported) in ${roomId}`)
+          out.push({
+            type: 'text',
+            roomId,
+            roomName,
+            sender: event.sender,
+            eventId: event.event_id,
+            threadRootId,
+            body: `[Encrypted image not supported: ${event.content.body ?? 'image'}] This room uses E2EE — the plugin cannot decrypt media.`,
+          })
+        }
+        continue
+      }
+      out.push({
+        type: 'image',
+        roomId,
+        roomName,
+        sender: event.sender,
+        eventId: event.event_id,
+        threadRootId,
+        body: event.content.body ?? event.content.filename ?? 'image',
+        mxcUrl: event.content.url,
+        mimeType: event.content.info?.mimetype ?? 'application/octet-stream',
+        size: event.content.info?.size ?? null,
+        filename: event.content.filename ?? null,
+      })
+    }
+  }
+  return out
+}
+
 export function parseSyncEvents(data: any): SyncEvent[] {
   const events: SyncEvent[] = []
   const joined = data.rooms?.join ?? {}
@@ -497,54 +551,7 @@ export function parseSyncEvents(data: any): SyncEvent[] {
     }
     const roomName: string = roomNameCache.get(roomId) ?? roomId
 
-    for (const event of room.timeline?.events ?? []) {
-      if (event.type !== 'm.room.message') continue
-
-      const relatesTo = event.content?.['m.relates_to']
-      const threadRootId = relatesTo?.rel_type === 'm.thread' ? relatesTo.event_id : null
-
-      const msgtype = event.content?.msgtype
-      if (msgtype === 'm.text') {
-        events.push({
-          type: 'text',
-          roomId,
-          roomName,
-          sender: event.sender,
-          eventId: event.event_id,
-          threadRootId,
-          body: event.content.body,
-        })
-      } else if (msgtype === 'm.image') {
-        if (!event.content.url) {
-          if (event.content.file) {
-            console.error(`Skipping encrypted image (E2EE not supported) in ${roomId}`)
-            events.push({
-              type: 'text',
-              roomId,
-              roomName,
-              sender: event.sender,
-              eventId: event.event_id,
-              threadRootId,
-              body: `[Encrypted image not supported: ${event.content.body ?? 'image'}] This room uses E2EE — the plugin cannot decrypt media.`,
-            })
-          }
-          continue
-        }
-        events.push({
-          type: 'image',
-          roomId,
-          roomName,
-          sender: event.sender,
-          eventId: event.event_id,
-          threadRootId,
-          body: event.content.body ?? event.content.filename ?? 'image',
-          mxcUrl: event.content.url,
-          mimeType: event.content.info?.mimetype ?? 'application/octet-stream',
-          size: event.content.info?.size ?? null,
-          filename: event.content.filename ?? null,
-        })
-      }
-    }
+    events.push(...parseTimelineEvents(roomId, roomName, room.timeline?.events ?? []))
   }
 
   return events
@@ -1189,6 +1196,17 @@ export async function setupThreadRoots(
 
 // ── Event Processing ──────────────────────────────────
 
+/** Event ids already forwarded to Claude by this process (bounded), so catch-up and live sync can't double-deliver. */
+export const forwardedEventIds = new Set<string>()
+export const FORWARDED_MAX = 1000
+export function rememberForwarded(eventId: string): void {
+  forwardedEventIds.add(eventId)
+  if (forwardedEventIds.size > FORWARDED_MAX) {
+    const oldest = forwardedEventIds.values().next().value
+    if (oldest !== undefined) forwardedEventIds.delete(oldest)
+  }
+}
+
 export async function processEvents(
   events: SyncEvent[],
   config: Config,
@@ -1207,6 +1225,9 @@ export async function processEvents(
         continue
       }
     }
+
+    if (forwardedEventIds.has(event.eventId)) continue
+    rememberForwarded(event.eventId)
 
     let content: string
     const meta: Record<string, string> = {
@@ -1253,6 +1274,76 @@ export async function processEvents(
       matrixReact(config, event.roomId, event.eventId, access.ackReaction).catch((err) =>
         console.error(`Ack reaction failed for ${event.eventId}:`, err)
       )
+    }
+  }
+}
+
+export const CATCH_UP_MAX_EVENTS = 20
+export const CATCH_UP_MAX_AGE_MS = 24 * 3600_000
+
+/**
+ * Messages in roomId the bot never delivered: those after its m.fully_read marker (set on every forwarded
+ * message), or, if the room has no marker yet, the room's most recent messages. Newest CATCH_UP_MAX_EVENTS
+ * within CATCH_UP_MAX_AGE_MS, oldest first.
+ */
+export async function fetchCatchUpEvents(config: Config, roomId: string, now = Date.now()): Promise<SyncEvent[]> {
+  const base = `${config.homeserverUrl}/_matrix/client/v3`
+  const headers = matrixHeaders(config.accessToken)
+  const room = encodeURIComponent(roomId)
+  const filter = encodeURIComponent(JSON.stringify({ types: ['m.room.message'] }))
+
+  const getJson = async (url: string, what: string): Promise<any> => {
+    const res = await fetch(url, { headers })
+    if (!res.ok) throw new Error(`${what} fetch failed: ${res.status}`)
+    return res.json()
+  }
+
+  const markerRes = await fetch(
+    `${base}/user/${encodeURIComponent(config.botUserId)}/rooms/${room}/account_data/m.fully_read`,
+    { headers },
+  )
+  if (markerRes.status !== 404 && !markerRes.ok) throw new Error(`fully_read fetch failed: ${markerRes.status}`)
+  const markerEventId: string | undefined = markerRes.ok ? (await markerRes.json())?.event_id : undefined
+
+  let chunk: any[]
+  if (markerEventId) {
+    const ctx = await getJson(`${base}/rooms/${room}/context/${encodeURIComponent(markerEventId)}?limit=0`, 'context')
+    if (!ctx?.end) return []
+    const msgs = await getJson(
+      `${base}/rooms/${room}/messages?dir=f&limit=50&from=${encodeURIComponent(ctx.end)}&filter=${filter}`,
+      'messages',
+    )
+    chunk = msgs?.chunk ?? []
+  } else {
+    // Nothing was ever delivered from this room (e.g. a fresh room messaged before its first session).
+    const msgs = await getJson(`${base}/rooms/${room}/messages?dir=b&limit=50&filter=${filter}`, 'messages')
+    chunk = [...(msgs?.chunk ?? [])].reverse()
+  }
+
+  const cutoff = now - CATCH_UP_MAX_AGE_MS
+  const recent = chunk.filter((e) => (e.origin_server_ts ?? 0) >= cutoff)
+  const kept = recent.slice(-CATCH_UP_MAX_EVENTS)
+  return parseTimelineEvents(roomId, roomNameCache.get(roomId) ?? roomId, kept)
+}
+
+/** Forward messages that arrived while no session was running. Only for an explicit room list (never "all rooms"). Never throws. */
+export async function runCatchUp(
+  config: Config,
+  access: Access,
+  threadRootByRoom: Map<string, string>,
+  mcp: Server,
+): Promise<void> {
+  if (!config.roomIds) {
+    console.error('Catch-up skipped (no MATRIX_ROOM_IDS)')
+    return
+  }
+  for (const roomId of config.roomIds) {
+    try {
+      const events = await fetchCatchUpEvents(config, roomId)
+      if (events.length) console.error(`Catch-up: forwarding ${events.length} message(s) from ${roomId}`)
+      await processEvents(events, config, access, threadRootByRoom, mcp)
+    } catch (err) {
+      console.error(`Catch-up failed for ${roomId}:`, err)
     }
   }
 }
@@ -1606,6 +1697,20 @@ if (import.meta.main) {
   }
 
   const mcp = createMcpServer(config, threadRootByRoom)
+  const prevOnInitialized = mcp.oninitialized
+  const initialized = new Promise<void>((resolve) => {
+    mcp.oninitialized = () => {
+      prevOnInitialized?.()
+      resolve()
+    }
+  })
+  // Roles install the typing controller synchronously, so catch-up (which starts typing) runs after that.
+  const startCatchUp = () => {
+    initialized
+      .then(() => new Promise((r) => setTimeout(r, 2000)))
+      .then(() => runCatchUp(config, access, threadRootByRoom, mcp))
+      .catch((err) => console.error('Catch-up error:', err))
+  }
   await mcp.connect(new StdioServerTransport())
   await setupThreadRoots(config, threadRootByRoom)
 
@@ -1616,14 +1721,19 @@ if (import.meta.main) {
       console.error('Fatal sync loop error:', err)
       process.exit(1)
     })
+    startCatchUp()
   } else {
     const lock = tryAcquireLock(CHANNELS_DIR)
     if (lock) {
       console.error('Role: MULTIPLEXER')
-      await startAsMultiplexer(config, access, mcp, threadRootByRoom, CHANNELS_DIR, lock)
+      const p = startAsMultiplexer(config, access, mcp, threadRootByRoom, CHANNELS_DIR, lock)
+      startCatchUp()
+      await p
     } else {
       console.error('Role: CLIENT')
-      await runAsClient(config, access, mcp, threadRootByRoom, CHANNELS_DIR)
+      const p = runAsClient(config, access, mcp, threadRootByRoom, CHANNELS_DIR)
+      startCatchUp()
+      await p
     }
   }
 }

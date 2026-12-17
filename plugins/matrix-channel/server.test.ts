@@ -1758,3 +1758,165 @@ describe('matrixToLink', () => {
       .toBe('https://matrix.to/#/!Xyz/%24e?via=host.example%3A8448')
   })
 })
+
+// ── Catch-up on startup ───────────────────────────────
+
+import {
+  parseTimelineEvents,
+  rememberForwarded,
+  forwardedEventIds,
+  FORWARDED_MAX,
+  fetchCatchUpEvents,
+  CATCH_UP_MAX_EVENTS,
+  CATCH_UP_MAX_AGE_MS,
+  processEvents,
+} from './server'
+
+describe('parseTimelineEvents', () => {
+  const msg = (content: any, extra: any = {}) => ({
+    type: 'm.room.message', sender: '@a:x', event_id: '$e', content, ...extra,
+  })
+
+  test('converts text', () => {
+    const r = parseTimelineEvents('!r:x', 'Room', [msg({ msgtype: 'm.text', body: 'hi' })])
+    expect(r).toEqual([
+      { type: 'text', roomId: '!r:x', roomName: 'Room', sender: '@a:x', eventId: '$e', threadRootId: null, body: 'hi' },
+    ])
+  })
+
+  test('converts image', () => {
+    const r = parseTimelineEvents('!r:x', 'Room', [
+      msg({ msgtype: 'm.image', body: 'p.png', url: 'mxc://x/y', info: { mimetype: 'image/png', size: 5 } }),
+    ])
+    expect(r).toHaveLength(1)
+    expect(r[0]).toMatchObject({ type: 'image', mxcUrl: 'mxc://x/y', mimeType: 'image/png', size: 5 })
+  })
+
+  test('skips non-message types and unknown msgtypes', () => {
+    const r = parseTimelineEvents('!r:x', 'Room', [
+      { type: 'm.reaction', sender: '@a:x', event_id: '$r', content: {} },
+      msg({ msgtype: 'm.audio', body: 'x' }),
+    ])
+    expect(r).toEqual([])
+  })
+
+  test('detects thread root', () => {
+    const r = parseTimelineEvents('!r:x', 'Room', [
+      msg({ msgtype: 'm.text', body: 'hi', 'm.relates_to': { rel_type: 'm.thread', event_id: '$root' } }),
+    ])
+    expect(r[0].threadRootId).toBe('$root')
+  })
+})
+
+describe('rememberForwarded', () => {
+  beforeEach(() => forwardedEventIds.clear())
+  afterEach(() => forwardedEventIds.clear())
+
+  test('evicts the oldest beyond FORWARDED_MAX', () => {
+    for (let i = 0; i <= FORWARDED_MAX; i++) rememberForwarded(`$e${i}`)
+    expect(forwardedEventIds.size).toBe(FORWARDED_MAX)
+    expect(forwardedEventIds.has('$e0')).toBe(false)
+    expect(forwardedEventIds.has('$e1')).toBe(true)
+    expect(forwardedEventIds.has(`$e${FORWARDED_MAX}`)).toBe(true)
+  })
+})
+
+describe('fetchCatchUpEvents', () => {
+  const config: Config = {
+    homeserverUrl: 'https://hs.example',
+    accessToken: 'tok',
+    botUserId: '@bot:x',
+    roomIds: ['!r:x'],
+    threadProject: null,
+    threadRootRoomId: null,
+  }
+  const NOW = 1_000_000_000_000
+  const realFetch = globalThis.fetch
+  let urls: string[]
+  afterEach(() => { globalThis.fetch = realFetch })
+
+  const json = (body: any, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  const ev = (i: number, ts: number) => ({
+    type: 'm.room.message', sender: '@alice:x', event_id: `$e${i}`, origin_server_ts: ts,
+    content: { msgtype: 'm.text', body: `m${i}` },
+  })
+
+  function stub(handler: (url: string) => Response) {
+    urls = []
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input)
+      urls.push(url)
+      return handler(url)
+    }) as any
+  }
+
+  test('no fully_read marker: falls back to recent messages, oldest first', async () => {
+    const newestFirst = [ev(3, NOW - 10), ev(2, NOW - 20), ev(1, NOW - CATCH_UP_MAX_AGE_MS - 1000)]
+    stub((url) =>
+      url.includes('/account_data/') ? json({ errcode: 'M_NOT_FOUND' }, 404) : json({ chunk: newestFirst }))
+    const r = await fetchCatchUpEvents(config, '!r:x', NOW)
+    expect(urls).toHaveLength(2)
+    expect(urls[1]).toContain('/rooms/!r%3Ax/messages?dir=b')
+    expect(r.map((e) => e.eventId)).toEqual(['$e2', '$e3'])
+  })
+
+  test('throws on non-404 fully_read error', async () => {
+    stub(() => json({ errcode: 'x' }, 500))
+    await expect(fetchCatchUpEvents(config, '!r:x', NOW)).rejects.toThrow()
+  })
+
+  test('happy path: urls, age filter, cap, ordering', async () => {
+    const chunk = [ev(-1, NOW - CATCH_UP_MAX_AGE_MS - 1000)]
+    for (let i = 0; i < CATCH_UP_MAX_EVENTS + 5; i++) chunk.push(ev(i, NOW - 1000 + i))
+    stub((url) => {
+      if (url.includes('/account_data/m.fully_read')) return json({ event_id: '$marker:x' })
+      if (url.includes('/context/')) return json({ end: 'tok_end' })
+      return json({ chunk })
+    })
+    const r = await fetchCatchUpEvents(config, '!r:x', NOW)
+    expect(urls[0]).toBe(
+      'https://hs.example/_matrix/client/v3/user/%40bot%3Ax/rooms/!r%3Ax/account_data/m.fully_read',
+    )
+    expect(urls[1]).toContain('/rooms/!r%3Ax/context/%24marker%3Ax?limit=0')
+    expect(urls[2]).toContain('/rooms/!r%3Ax/messages?')
+    expect(urls[2]).toContain('dir=f')
+    expect(urls[2]).toContain('from=tok_end')
+    expect(r).toHaveLength(CATCH_UP_MAX_EVENTS)
+    expect(r.map((e) => e.eventId)).toEqual(
+      Array.from({ length: CATCH_UP_MAX_EVENTS }, (_, i) => `$e${i + 5}`),
+    )
+  })
+
+  test('throws on non-ok context', async () => {
+    stub((url) =>
+      url.includes('/account_data/') ? json({ event_id: '$m' }) : json({ errcode: 'x' }, 500))
+    await expect(fetchCatchUpEvents(config, '!r:x', NOW)).rejects.toThrow()
+  })
+})
+
+describe('processEvents dedupe', () => {
+  beforeEach(() => forwardedEventIds.clear())
+  afterEach(() => forwardedEventIds.clear())
+
+  test('same event twice yields one notification', async () => {
+    const config: Config = {
+      homeserverUrl: 'https://hs.example', accessToken: 't', botUserId: BOT,
+      roomIds: null, threadProject: null, threadRootRoomId: null,
+    }
+    const access: Access = { allowedUsers: ['@alice:x'], ackReaction: null, maxImageSize: 1024 }
+    const event: SyncEvent = {
+      type: 'text', roomId: '!r:x', roomName: 'r', sender: '@alice:x', eventId: '$dup', threadRootId: null, body: 'hi',
+    }
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async () => new Response('{}', { status: 200 })) as any
+    try {
+      const { mcp, calls } = mockMcp()
+      await processEvents([event, event], config, access, new Map(), mcp)
+      await processEvents([event], config, access, new Map(), mcp)
+      expect(calls).toHaveLength(1)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})

@@ -3,6 +3,7 @@
 
 Usage:
   claude-matrix [--room <!id:server|#alias:server>] [--new-room] [--list] [claude args...]
+  claude-matrix spawn <dir> [--create] [--prompt TEXT] [--tmux-session NAME] [--force] [-- claude args...]
 
   (no flag)    use the room mapped to this project; create one if none exists
   --room X     adopt an existing (unencrypted) room for this project and save the mapping
@@ -11,6 +12,11 @@ Usage:
 
   [claude args...] are passed through to `claude` unchanged, e.g.
   `claude-matrix --worktree --tmux` (Claude's --tmux requires --worktree).
+
+  spawn        start a claude-matrix session for <dir> in a new detached tmux window
+               (--create: mkdir + git init if missing; --prompt: opening message;
+               --force: skip the already-running check). The dev-channels prompt is
+               auto-accepted; the workspace trust prompt is left for a human.
 
 The project is the git toplevel of the cwd (or the cwd itself outside a repo).
 Created rooms are room version 12, private, unencrypted, and every user in
@@ -23,8 +29,11 @@ space with power to send m.space.child; linking failures only warn.
 """
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -152,12 +161,12 @@ class Matrix:
         return self.call("POST", "/createRoom", body)["room_id"]
 
 
-def project_dir() -> Path:
+def project_dir(cwd: Path | None = None) -> Path:
     try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True)
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True, cwd=cwd)
         return Path(top.stdout.strip()).resolve()
     except (subprocess.CalledProcessError, FileNotFoundError):
-        return Path.cwd().resolve()
+        return (cwd or Path.cwd()).resolve()
 
 
 def load_rooms() -> dict:
@@ -175,8 +184,132 @@ def save_rooms(rooms: dict) -> None:
     tmp.replace(ROOMS_FILE)
 
 
+def find_running(project: Path):
+    """Return the pid of a claude-matrix session whose cwd is project, or None."""
+    for entry in Path("/proc").glob("[0-9]*"):
+        try:
+            argv = entry.joinpath("cmdline").read_bytes().split(b"\0")
+            if os.path.basename(argv[0].decode(errors="replace")) != "claude":
+                continue
+            if b"--dangerously-load-development-channels" not in argv:
+                continue
+            if Path(os.readlink(entry / "cwd")).resolve() == project:
+                return int(entry.name)
+        except OSError:
+            continue
+    return None
+
+
+def tmux(*a: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["tmux", *a], capture_output=True, text=True, check=check)
+
+
+def pick_tmux_session(explicit: str | None) -> str:
+    name = explicit or os.environ.get("CLAUDE_MATRIX_TMUX_SESSION")
+    if name:
+        return name
+    if os.environ.get("TMUX"):
+        r = tmux("display-message", "-p", "#S", check=False)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    r = tmux("list-sessions", "-F", "#S", check=False)
+    names = r.stdout.split() if r.returncode == 0 else []
+    if names:
+        return names[0]
+    r = tmux("new-session", "-d", "-s", "claude", check=False)
+    if r.returncode != 0:
+        die(f"could not create tmux session: {r.stderr.strip()}")
+    return "claude"
+
+
+def spawn(args: list) -> None:
+    create = force = False
+    prompt = tmux_session = target = None
+    extra: list = []
+    while args:
+        a = args.pop(0)
+        if a == "--":
+            extra = args
+            break
+        if a == "--create":
+            create = True
+        elif a == "--force":
+            force = True
+        elif a in ("--prompt", "--tmux-session"):
+            if not args:
+                die(f"{a} needs a value")
+            if a == "--prompt":
+                prompt = args.pop(0)
+            else:
+                tmux_session = args.pop(0)
+        elif a.startswith("-"):
+            die(f"spawn: unknown option {a}")
+        elif target is None:
+            target = a
+        else:
+            die(f"spawn: unexpected argument {a}")
+    if not target:
+        die("usage: claude-matrix spawn <dir> [--create] [--prompt TEXT] [--tmux-session NAME] [--force] [-- claude args...]")
+    if not shutil.which("tmux"):
+        die("tmux is not installed")
+
+    d = Path(target).expanduser().resolve()
+    if not d.is_dir():
+        if not create:
+            die(f"{d} does not exist (use --create to make it)")
+        d.mkdir(parents=True)
+        r = subprocess.run(["git", "init", "-b", "main"], cwd=d, capture_output=True, text=True)
+        if r.returncode != 0:
+            die(f"git init failed in {d}: {r.stderr.strip()}")
+        print(f"claude-matrix: created {d}", file=sys.stderr)
+    project = project_dir(d)
+
+    if not force:
+        pid = find_running(project)
+        if pid:
+            die(f"a claude-matrix session is already running for {project} (pid {pid}); use --force to start another")
+
+    session = pick_tmux_session(tmux_session)
+    script = os.path.realpath(__file__)
+    # "--" ends option parsing: claude's --dangerously-load-development-channels takes a variadic list
+    # and would otherwise swallow the prompt as a channel name.
+    parts = [script, *extra] + (["--", prompt] if prompt else [])
+    cmd = f"cd {shlex.quote(str(project))} && {' '.join(shlex.quote(p) for p in parts)}; exec \"${{SHELL:-bash}}\""
+    r = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"{session}:", "-n", project.name,
+             "-c", str(project), cmd, check=False)
+    if r.returncode != 0:
+        die(f"tmux new-window failed: {r.stderr.strip()}")
+    wid = r.stdout.strip()
+    label = f"{session}:{project.name} ({wid})"
+
+    sent_enter = False
+    text = ""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        cap = tmux("capture-pane", "-p", "-t", wid, check=False)
+        if cap.returncode != 0:
+            die(f"tmux window {label} went away: {cap.stderr.strip()}")
+        text = cap.stdout
+        if "Yes, I trust this folder" in text:
+            print(f"claude-matrix: {label} is waiting on the workspace trust prompt for {project}; answer it in tmux")
+            return
+        if "I am using this for local development" in text and not sent_enter:
+            tmux("send-keys", "-t", wid, "Enter", check=False)
+            sent_enter = True
+        if "Channels (experimental)" in text:
+            room = load_rooms().get(str(project), {}).get("room_id", "unknown")
+            print(f"claude-matrix: spawned {label} for {project} (room {room})")
+            return
+    print(f"claude-matrix: warning: timed out waiting for {label} to become ready; last output:", file=sys.stderr)
+    lines = [l for l in text.splitlines() if l.strip()]
+    print("\n".join(lines[-15:]), file=sys.stderr)
+
+
 def main() -> None:
     args = sys.argv[1:]
+    if args and args[0] == "spawn":
+        return spawn(args[1:])
     room_arg, new_room = None, False
     while args and args[0] in ("--room", "--new-room", "--list"):
         flag = args.pop(0)
@@ -230,7 +363,7 @@ def main() -> None:
         rooms[key] = {"room_id": room_id, "name": project.name}
         save_rooms(rooms)
 
-    env = dict(os.environ, MATRIX_ROOM_IDS=room_id)
+    env = dict(os.environ, MATRIX_ROOM_IDS=room_id, CLAUDE_MATRIX_LAUNCHER=os.path.realpath(__file__))
     env.pop("MATRIX_SPACE_ID", None)
     env.pop("MATRIX_THREADS", None)
     env.pop("MATRIX_THREAD_ROOT_ROOM_ID", None)

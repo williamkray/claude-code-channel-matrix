@@ -69,6 +69,17 @@ claude-matrix --worktree --tmux   # anything else is passed through to `claude`
 - **Launch:** runs `claude --plugin-dir <repo>/plugins/matrix-channel --dangerously-load-development-channels plugin:matrix@inline` with `MATRIX_ROOM_IDS` set to the project's room. Set `CLAUDE_MATRIX_PLUGIN_DIR` to use a different plugin directory.
 - **Credentials:** read from the same `~/.claude/channels/matrix/.env` the plugin uses.
 
+### Spawning sessions in tmux (`claude-matrix spawn`)
+
+```bash
+claude-matrix spawn ~/Code/myproject --prompt "Look at the open issues and propose a plan"
+claude-matrix spawn ~/Code/newthing --create   # mkdir + git init first
+```
+
+`spawn` starts a `claude-matrix` session for a directory in a new detached tmux window named after the project. It uses `--tmux-session`, then `$CLAUDE_MATRIX_TMUX_SESSION`, then the current tmux session, then the first existing one, and creates a `claude` session if there are none. It accepts the development-channels warning automatically. It does **not** answer the first-run workspace trust prompt; it reports that the window is waiting on it so a human can decide. `--prompt` becomes the new session's opening message. `spawn` refuses to start a second session for a project that already has one running unless you pass `--force`. Anything after `--` is passed through to `claude`.
+
+Sessions started by the launcher get `CLAUDE_MATRIX_LAUNCHER` in their environment, and the plugin ships a `spawn` skill. Ask any session (for example from Matrix) to "spin up a session for X", and it picks the directory, runs `spawn` with your request as the opening prompt, and reports the window and room back to you.
+
 ### Spaces
 
 Set `MATRIX_SPACE_ID` (a room ID or `#alias`) in `.env` to keep project rooms in a Matrix space:
@@ -206,6 +217,10 @@ Claude writes Markdown, so the `reply` tool renders `text` to `org.matrix.custom
 ## Read receipts
 
 When a message from an allowed sender is forwarded to Claude, the bot posts to `/rooms/{roomId}/read_markers`. That sets both the public `m.read` receipt and the `m.fully_read` marker on the event. You see the bot's read marker move as soon as Claude has the message, so no acknowledgment emoji is needed.
+
+## Catch-up on startup
+
+Messages sent to a room while no session is running for it aren't lost. When a session starts, the plugin looks up the bot's read marker in each of its rooms (the plugin marks every forwarded message read) and forwards anything after it (or, in a room where it has never delivered a message, the most recent messages): at most the 20 newest messages from the last 24 hours. Catch-up only runs when `MATRIX_ROOM_IDS` is set, as it is with the launcher, so an "all rooms" session never replays history. A message delivered by both catch-up and the live sync is forwarded only once.
 
 ## Subagent threads
 
