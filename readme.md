@@ -227,8 +227,10 @@ Messages sent to a room while no session is running for it aren't lost. When a s
 The plugin ships Claude Code [hooks](https://code.claude.com/docs/en/hooks) (`hooks/hooks.json` and `hooks/subagent.ts`). They post each subagent Claude spawns as a thread in the session's room. The threads are for display only, so you can see work happening; replies in them are not routed to the subagent.
 
 - **Start** (`PreToolUse` on `Agent`): a thread root such as "🤖 **Explore** · `haiku`" with the task description. It shows the requested model, or *default model* if none was requested. Agents spawned by another subagent are labelled as such.
-- **Foreground finish** (`PostToolUse`, status `completed`): the agent's report, truncated to about 3,500 characters, is posted in the thread. A footer shows the model it actually ran on, tokens, duration, and tool-call count, and the root gets a ✅ reaction.
-- **Background agents** (`PostToolUse`, status `async_launched`): "⏳ Running in background on `<model>`" is posted at launch. On `SubagentStop`, the report is posted and the root gets ✅. The report is taken from the agent's `SubagentHandback` message when there is one, otherwise from `last_assistant_message`.
+- **Foreground finish** (`PostToolUse`, status `completed`): a one-line "✅" summary is posted in the thread: the model it actually ran on, tokens, duration, and tool-call count. The root gets a ✅ reaction.
+- **Background agents** (`PostToolUse`, status `async_launched`): "⏳ Running in background on `<model>`" is posted at launch. On `SubagentStop`, a "✅" line with the model and duration is posted and the root gets ✅.
+
+The agent's report itself isn't mirrored. The main session summarizes it in its own reply, so posting it in the thread would only duplicate that.
 
 The hooks are active only when `MATRIX_ROOM_IDS` is set, and they post to the first room listed. They read credentials from the same `.env` file. They never block or fail a tool call: errors are logged to stderr and the hook exits 0. They cost no model tokens. Per-agent state is kept as one file per agent under `$CLAUDE_PLUGIN_DATA/subagent-threads/`, and stale entries are pruned after a day. A small `events.log` there records hook correlation IDs for debugging.
 

@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Agent|Task|SubagentHandback",
+        "matcher": "Agent|Task",
         "hooks": [{ "type": "command", "command": "bun \"${CLAUDE_PLUGIN_ROOT}/hooks/subagent.ts\"", "timeout": 15 }]
       }
     ],

@@ -3,10 +3,11 @@
  * Claude Code hook: mirror subagent activity into Matrix threads.
  *
  *   PreToolUse(Agent)            -> post a thread root: agent type, requested model, description
- *   PostToolUse(Agent) completed -> post the report + resolved model/tokens/duration into the thread, react ✅
+ *   PostToolUse(Agent) completed -> post resolved model/tokens/duration into the thread, react ✅
  *   PostToolUse(Agent) async     -> note the resolved model; completion is handled by SubagentStop
- *   PreToolUse(SubagentHandback) -> stash a background agent's report (last_assistant_message omits it)
- *   SubagentStop                 -> post a background agent's report into its thread, react ✅
+ *   SubagentStop                 -> post a background agent's model/duration into its thread, react ✅
+ *
+ * The agent's report itself is not mirrored: the main session summarizes it in its own reply.
  *
  * Only active when MATRIX_ROOM_IDS is set (i.e. launched via claude-matrix). Never blocks or fails
  * the tool call: every error is logged to stderr and the hook exits 0.
@@ -19,7 +20,6 @@ import { markdownToHtml } from '../format'
 const CHANNELS_DIR = process.env.MATRIX_CHANNELS_DIR
   ?? join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'channels', 'matrix')
 const STATE_ROOT = join(process.env.CLAUDE_PLUGIN_DATA ?? CHANNELS_DIR, 'subagent-threads')
-const MAX_REPORT = 3500
 const STALE_MS = 24 * 3600_000
 
 type Json = Record<string, any>
@@ -124,10 +124,6 @@ function fmtTokens(n?: number): string | undefined {
   if (!n) return undefined
   return n >= 1000 ? `${(n / 1000).toFixed(1)}k tokens` : `${n} tokens`
 }
-function truncate(text: string): string {
-  const t = text.trim()
-  return t.length > MAX_REPORT ? `${t.slice(0, MAX_REPORT)}\n\n… *(truncated, ${t.length} chars total)*` : t
-}
 function footer(parts: (string | undefined)[]): string {
   return parts.filter(Boolean).join(' · ')
 }
@@ -158,26 +154,15 @@ async function onAgentPost(input: Json): Promise<void> {
     return
   }
   if (r.status === 'completed') {
-    const text = Array.isArray(r.content)
-      ? r.content.filter((c: Json) => c?.type === 'text').map((c: Json) => c.text).join('\n\n')
-      : String(r.content ?? '')
     const used = Array.isArray(r.modelsUsed) && r.modelsUsed.length > 1 ? `models: ${r.modelsUsed.join(', ')}` : undefined
     const meta = footer([model, used, fmtTokens(r.totalTokens), fmtDuration(r.totalDurationMs ?? input.duration_ms),
       r.totalToolUseCount != null ? `${r.totalToolUseCount} tool calls` : undefined])
-    await post(`${truncate(text) || '*(no report)*'}\n\n---\n✅ ${meta || 'done'}`, st.root)
+    await post(`✅ ${meta || 'done'}`, st.root)
     await react(st.root, '✅')
     return
   }
   await post(`⚠️ Subagent ended with status \`${r.status ?? 'unknown'}\``, st.root)
   await react(st.root, '⚠️')
-}
-
-async function onHandback(input: Json): Promise<void> {
-  if (!input.agent_id) return
-  const key = `agent-${normId(input.agent_id)}`
-  const st = readState(input.session_id, key)
-  const msg = input.tool_input?.message
-  if (st && typeof msg === 'string') writeState(input.session_id, key, { ...st, report: msg })
 }
 
 async function onSubagentStop(input: Json): Promise<void> {
@@ -186,9 +171,8 @@ async function onSubagentStop(input: Json): Promise<void> {
   const st = readState(input.session_id, key)
   if (!st) return // foreground agents are reported by PostToolUse
   dropState(input.session_id, key)
-  const text = st.report || input.last_assistant_message || ''
   const meta = footer([st.model ? `\`${st.model}\`` : undefined, fmtDuration(Date.now() - st.started)])
-  await post(`${truncate(text) || '*(no report)*'}\n\n---\n✅ ${meta || 'done'}`, st.root)
+  await post(`✅ ${meta || 'done'}`, st.root)
   await react(st.root, '✅')
 }
 
@@ -201,7 +185,6 @@ async function main(): Promise<void> {
   const ev = input.hook_event_name
   const tool = input.tool_name
   if (ev === 'PreToolUse' && (tool === 'Agent' || tool === 'Task')) return onAgentPre(input)
-  if (ev === 'PreToolUse' && tool === 'SubagentHandback') return onHandback(input)
   if (ev === 'PostToolUse' && (tool === 'Agent' || tool === 'Task')) return onAgentPost(input)
   if (ev === 'SubagentStop') return onSubagentStop(input)
 }
