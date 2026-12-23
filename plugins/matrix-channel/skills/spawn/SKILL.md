@@ -28,3 +28,7 @@ The launcher is at `$CLAUDE_MATRIX_LAUNCHER` (set by `claude-matrix`). If it is 
    - If it refuses because a session is already running, tell the user instead of using `--force`, unless they asked for a second session.
 
 5. **Report back:** the tmux window, directory, room id, and that the user should accept the room invite if the room is new.
+
+## Related
+
+`"$CLAUDE_MATRIX_LAUNCHER" status` lists the registered and running sessions (state, tmux window, room). To restart sessions (e.g. after a model change), use `"$CLAUDE_MATRIX_LAUNCHER" restart <dir|name>` or `restart-all` rather than typing `/exit` manually. They only touch idle sessions and handle the calling session last, after its turn ends. From inside a session they detach into the background and log to `~/.claude/channels/matrix/restart.log`.

@@ -80,6 +80,55 @@ claude-matrix spawn ~/Code/newthing --create   # mkdir + git init first
 
 Sessions started by the launcher get `CLAUDE_MATRIX_LAUNCHER` in their environment, and the plugin ships a `spawn` skill. Ask any session (for example from Matrix) to "spin up a session for X", and it picks the directory, runs `spawn` with your request as the opening prompt, and reports the window and room back to you.
 
+### Managing sessions
+
+Every session started with `spawn` is recorded in `~/.claude/channels/matrix/registry.json` (project, tmux session, extra `claude` args), so the launcher knows which sessions *should* exist. Sessions you started by hand are shown by `status` with a `*`, and `restart-all` adopts them into the registry.
+
+```bash
+claude-matrix status                 # state, project, tmux window and room for every session
+claude-matrix stop vaycay            # /exit an idle session and unregister it
+claude-matrix restart vaycay --wait  # restart one session (e.g. to pick up a new default model)
+claude-matrix restart-all            # restart everything
+claude-matrix restart-all -- --model opus   # ...with new claude args (saved to the registry)
+claude-matrix up                     # start registered sessions that are down (boot recovery)
+```
+
+`<dir|name>` is either a path or the basename of a registered, running or known project. Ambiguous names are rejected with the candidates listed. States are `idle`, `busy` (mid-turn, or background agents running), `blocked` (a dialog or permission prompt is showing), `draft` (text in the input box), `unknown`, `running (no tmux)` and `down`. A session counts as idle only if its input box is positively found and empty (a greyed suggestion is fine), so nothing is ever typed into a dialog or over a draft.
+
+- **`stop`/`restart`** type `/exit` into idle sessions only and never kill anything. Busy or blocked sessions are skipped, or with `--wait` polled every 5 seconds for up to 30 minutes until idle.
+- **`--continue`:** restarts and `up` start `claude --continue`, which resumes the most recent conversation in that directory. A directory with no earlier conversation starts fresh.
+- **Background runs:** `restart` and `restart-all` re-exec themselves detached (log: `~/.claude/channels/matrix/restart.log`) when run from inside a claude session or with `--detach`, so a tool timeout can't interrupt them half way. Once a session has exited it is always respawned, and SIGTERM/SIGHUP are deferred until that respawn finishes. A global lock serializes exits and spawns.
+- **Registered args:** only your extra `claude` args are saved; `--continue`, `--resume`, `--new-room`, `--list` and the prompt are dropped. `-- ` with nothing after it clears them. Adopted sessions have their args read from `/proc`.
+- **Self-restart:** if the session running the command is one of the targets, it is handled last and asynchronously. A detached helper waits for the session's current turn to finish, then restarts it, logging to `~/.claude/channels/matrix/restart-self.log`.
+
+### Control daemon
+
+`claude-matrix daemon` is an always-on process that listens in a "Claude control" room for commands. The room is created on first run (same settings as project rooms, linked into the space if one is set) and saved in `control.json`. Only users in `access.json` `allowedUsers` are obeyed.
+
+| Command | Does |
+|---|---|
+| `!status` | list sessions |
+| `!spawn <dir\|name> [--create] [prompt...]` | start a session; `--create` needs an absolute path |
+| `!restart <dir\|name> [--wait]` | restart one session |
+| `!restart-all [--wait]` | restart every session |
+| `!stop <dir\|name>` | exit and unregister a session |
+| `!up` | start registered sessions that are down |
+| `!help` | list commands |
+
+Commands run the launcher itself as a subprocess and the output comes back as a notice. History is not replayed, so commands sent while the daemon was down are ignored (this avoids re-running a stale `!restart-all`). On start the daemon runs `up` and posts to the control room if it started or failed to start anything. It never restarts running sessions on its own.
+
+To run it at boot:
+
+```bash
+claude-matrix install-service   # writes ~/.config/systemd/user/claude-matrix.service, enables and starts it
+journalctl --user -u claude-matrix -f
+loginctl enable-linger $USER    # needed to start at boot without logging in
+```
+
+The unit uses `KillMode=process`, so stopping or restarting the daemon doesn't kill the tmux server that holds your sessions. A tmux server started by the service (for example by `up` after a reboot) has the service's environment: `PATH` is frozen at install time and there is no SSH agent. Rerun `install-service` after changing your `PATH`.
+
+Lifecycle commands (`!spawn`, `!restart`, `!restart-all`, `!stop`, `!up`) run one at a time in a worker with no timeout, so `!status` and `!help` stay responsive while one is running. Bare names in `!spawn` only match known projects, never directories relative to the daemon's cwd.
+
 ### Spaces
 
 Set `MATRIX_SPACE_ID` (a room ID or `#alias`) in `.env` to keep project rooms in a Matrix space:

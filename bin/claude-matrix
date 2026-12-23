@@ -3,7 +3,14 @@
 
 Usage:
   claude-matrix [--room <!id:server|#alias:server>] [--new-room] [--list] [claude args...]
-  claude-matrix spawn <dir> [--create] [--prompt TEXT] [--tmux-session NAME] [--force] [-- claude args...]
+  claude-matrix spawn <dir|name> [--create] [--prompt TEXT] [--tmux-session NAME] [--force] [-- claude args...]
+  claude-matrix status
+  claude-matrix stop <dir|name>
+  claude-matrix restart <dir|name> [--wait] [--detach] [-- claude args...]
+  claude-matrix restart-all [--wait] [--detach] [-- claude args...]
+  claude-matrix up
+  claude-matrix daemon
+  claude-matrix install-service
 
   (no flag)    use the room mapped to this project; create one if none exists
   --room X     adopt an existing (unencrypted) room for this project and save the mapping
@@ -17,6 +24,30 @@ Usage:
                (--create: mkdir + git init if missing; --prompt: opening message;
                --force: skip the already-running check). The dev-channels prompt is
                auto-accepted; the workspace trust prompt is left for a human.
+               Spawned sessions are recorded in the registry (registry.json).
+
+  <dir|name>   a path (contains "/" or starts with "~" or "."), or the basename of a
+               registered/running project, or of a project in rooms.json.
+  status       list registered and running sessions: state (idle/busy/blocked/
+               draft/unknown/running (no tmux)/down), project, tmux window, room. "*" = running
+               but not registered.
+  stop         /exit an idle session and drop it from the registry (never kills).
+  restart      /exit an idle session and start it again with --continue (the most
+               recent conversation in that directory). Busy/blocked sessions are
+               skipped, or with --wait polled (up to 30 min) until idle. Only a session
+               whose input box is empty is considered idle (drafts, dialogs and
+               background agents count as not idle). From inside a claude session,
+               or with --detach, it runs in the background (log: restart.log). Args after
+               "--" replace the registered claude args. The calling session, if
+               targeted, is restarted last, asynchronously, after its current turn.
+  restart-all  restart for every registered or running session (adopts unregistered
+               running ones into the registry).
+  up           start registered sessions that are down (boot recovery); never touches
+               running ones.
+  daemon       always-on Matrix control daemon: listens in the control room for
+               !help !status !spawn !restart !restart-all !stop !up, and runs `up`
+               on start. History is not replayed.
+  install-service  install and enable a systemd user unit that runs `daemon`.
 
 The project is the git toplevel of the cwd (or the cwd itself outside a repo).
 Created rooms are room version 12, private, unencrypted, and every user in
@@ -27,12 +58,20 @@ environment. New rooms are created inside that space, and the mapped room is
 linked into it on every launch (idempotent). The bot must be a member of the
 space with power to send m.space.child; linking failures only warn.
 """
+import contextlib
+import fcntl
+import html
 import json
 import os
+import queue
+import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -87,7 +126,7 @@ class Matrix:
         self.bot = env["MATRIX_BOT_USER_ID"]
         self.server = self.bot.split(":", 1)[1]
 
-    def call(self, method: str, path: str, body=None, ok404=False, soft=False):
+    def call(self, method: str, path: str, body=None, ok404=False, soft=False, timeout=30):
         req = urllib.request.Request(
             self.base + path,
             method=method,
@@ -95,7 +134,7 @@ class Matrix:
             headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read() or b"{}")
         except urllib.error.HTTPError as e:
             if ok404 and e.code == 404:
@@ -104,6 +143,8 @@ class Matrix:
             msg = f"{method} {path.split('?')[0]} -> HTTP {e.code}: {detail}"
         except urllib.error.URLError as e:
             msg = f"{method} {path} failed: {e.reason}"
+        except (OSError, ValueError) as e:  # read timeouts, resets, bad JSON
+            msg = f"{method} {path} failed: {e}"
         if soft:
             print(f"claude-matrix: warning: {msg}", file=sys.stderr)
             return None
@@ -143,12 +184,12 @@ class Matrix:
         if not (parent and parent.get("via")):
             self.call("PUT", parent_path, {**via, "canonical": True}, soft=True)
 
-    def create(self, project: Path, owners: list, space_id=None) -> str:
+    def create_room(self, name: str, topic: str, owners: list, space_id=None) -> str:
         body = {
             "room_version": "12",
             "preset": "private_chat",
-            "name": f"Claude: {project.name}",
-            "topic": f"Claude Code channel for {project}",
+            "name": name,
+            "topic": topic,
             "invite": owners,
             "creation_content": {"additional_creators": owners},
         }
@@ -159,6 +200,27 @@ class Matrix:
                 "content": {"via": [self.server], "canonical": True},
             }]
         return self.call("POST", "/createRoom", body)["room_id"]
+
+    def create(self, project: Path, owners: list, space_id=None) -> str:
+        return self.create_room(f"Claude: {project.name}", f"Claude Code channel for {project}", owners, space_id)
+
+    def prepare_room(self, room_id: str, owners: list, space_id=None) -> None:
+        """Common post-join steps: refuse E2EE, link into the space, (re-)invite owners."""
+        if self.encrypted(room_id):
+            die(f"{room_id} has E2EE enabled; the Matrix channel plugin only supports unencrypted rooms")
+        if space_id:
+            self.link_to_space(space_id, room_id)
+        for user in owners:  # re-invite owners who left so the room stays reachable
+            if self.membership(room_id, user) not in ("join", "invite"):
+                self.call("POST", f"/rooms/{self.q(room_id)}/invite", {"user_id": user})
+
+    def space(self, env: dict):
+        """Resolve and join MATRIX_SPACE_ID, or None if unset."""
+        if not env.get("MATRIX_SPACE_ID"):
+            return None
+        space_id = self.resolve(env["MATRIX_SPACE_ID"])
+        self.call("POST", f"/join/{self.q(space_id)}", {}, soft=True)  # accept a pending invite to the space
+        return space_id
 
 
 def project_dir(cwd: Path | None = None) -> Path:
@@ -177,26 +239,130 @@ def load_rooms() -> dict:
 
 
 def save_rooms(rooms: dict) -> None:
+    _atomic_write(ROOMS_FILE, rooms)
+
+
+REGISTRY_FILE = CHANNELS_DIR / "registry.json"
+CONTROL_FILE = CHANNELS_DIR / "control.json"
+SELF_LOG = CHANNELS_DIR / "restart-self.log"
+RESTART_LOG = CHANNELS_DIR / "restart.log"
+PROC = Path("/proc")
+DEV_FLAG = b"--dangerously-load-development-channels"
+EXIT_WAIT = 30          # seconds to wait for /exit to take effect
+IDLE_WAIT = 30 * 60     # seconds --wait / _restart-self poll for an idle session
+UP_NOTHING = "up: all registered sessions already running"
+
+
+def _atomic_write(path: Path, data: dict) -> None:
     CHANNELS_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = ROOMS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(rooms, indent=2) + "\n")
-    tmp.chmod(0o600)
-    tmp.replace(ROOMS_FILE)
+    fd, tmp = tempfile.mkstemp(dir=CHANNELS_DIR, prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(data, indent=2) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _load_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_registry() -> dict:
+    return _load_json(REGISTRY_FILE)
+
+
+def save_registry(reg: dict) -> None:
+    _atomic_write(REGISTRY_FILE, reg)
+
+
+def register(project, tmux_session: str, args) -> None:
+    key = str(project)
+    with flock("registry.lock"):
+        reg = load_registry()
+        added = reg.get(key, {}).get("added") or time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        reg[key] = {"tmux_session": tmux_session, "args": sanitize_args(args), "added": added}
+        save_registry(reg)
+
+
+def unregister(project) -> bool:
+    with flock("registry.lock"):
+        reg = load_registry()
+        if reg.pop(str(project), None) is None:
+            return False
+        save_registry(reg)
+    return True
+
+
+def is_session_proc(entry: Path) -> bool:
+    """True if /proc/<pid> is a claude process started with the dev-channels flag."""
+    try:
+        argv = entry.joinpath("cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return os.path.basename(argv[0].decode(errors="replace")) == "claude" and DEV_FLAG in argv
+
+
+def proc_cwd(entry: Path):
+    try:
+        return Path(os.readlink(entry / "cwd")).resolve()
+    except OSError:
+        return None
+
+
+def proc_ppid(pid: int):
+    try:
+        stat = (PROC / str(pid) / "stat").read_text()
+        return int(stat.rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_alive(pid: int) -> bool:
+    try:
+        state = (PROC / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state != "Z"
+
+
+def find_all_running() -> dict:
+    """One /proc scan: {project path: pid} for every claude-matrix session."""
+    out: dict = {}
+    for entry in sorted(PROC.glob("[0-9]*"), key=lambda e: int(e.name)):
+        if is_session_proc(entry):
+            cwd = proc_cwd(entry)
+            if cwd is not None:
+                out.setdefault(cwd, int(entry.name))
+    return out
 
 
 def find_running(project: Path):
     """Return the pid of a claude-matrix session whose cwd is project, or None."""
-    for entry in Path("/proc").glob("[0-9]*"):
-        try:
-            argv = entry.joinpath("cmdline").read_bytes().split(b"\0")
-            if os.path.basename(argv[0].decode(errors="replace")) != "claude":
-                continue
-            if b"--dangerously-load-development-channels" not in argv:
-                continue
-            if Path(os.readlink(entry / "cwd")).resolve() == project:
-                return int(entry.name)
-        except OSError:
-            continue
+    return find_all_running().get(project)
+
+
+def self_project():
+    """Project of the claude-matrix session this process runs under, or None."""
+    env = os.environ.get("CLAUDE_MATRIX_SELF")  # set when we re-exec detached (ancestry is lost)
+    if env:
+        return Path(env)
+    cur = os.getpid()
+    for _ in range(64):
+        if cur is None or cur <= 1:
+            return None
+        if is_session_proc(PROC / str(cur)):
+            return proc_cwd(PROC / str(cur))
+        cur = proc_ppid(cur)
     return None
 
 
@@ -204,9 +370,104 @@ def tmux(*a: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(["tmux", *a], capture_output=True, text=True, check=check)
 
 
+def pane_map() -> dict:
+    """{pane_pid: (pane_id, 'session:window')} for every tmux pane."""
+    try:
+        r = tmux("list-panes", "-a", "-F", "#{pane_pid} #{pane_id} #{session_name}:#{window_name}", check=False)
+    except FileNotFoundError:
+        return {}
+    out = {}
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            try:
+                pp, pane, target = line.split(" ", 2)
+                out[int(pp)] = (pane, target)
+            except ValueError:
+                continue
+    return out
+
+
+def session_pane(pid: int, panes: dict | None = None):
+    """(pane_id, 'session:window') of the tmux pane that pid runs in, or None."""
+    panes = pane_map() if panes is None else panes
+    cur = pid
+    for _ in range(64):
+        if cur in panes:
+            return panes[cur]
+        cur = proc_ppid(cur)
+        if cur is None or cur <= 1:
+            return None
+    return None
+
+
+def classify(pane: str) -> str:
+    """idle | busy | blocked | draft | unknown for a tmux pane. Only 'idle' is safe to type /exit into."""
+    r = tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}", check=False)
+    if r.returncode != 0 or r.stdout.strip() != "0":
+        return "busy"  # copy-mode (a '/' would start a search) or can't tell: be conservative
+    cap = tmux("capture-pane", "-e", "-p", "-t", pane, check=False)
+    if cap.returncode != 0:
+        return "busy"
+    return classify_text(cap.stdout)
+
+
+def classify_text(text: str) -> str:
+    """Positive idle detection from `capture-pane -e -p` output (see classify).
+
+    Markers are only looked for around the input box at the bottom of the screen: the transcript above it
+    can legitimately contain phrases like "Do you want" or "esc to interrupt".
+    """
+    raw = text.rstrip("\n").split("\n")
+    plain = [ANSI_RE.sub("", l) for l in raw]
+
+    def dialog(lines) -> bool:
+        low = "\n".join(lines).lower()
+        return (any(m in low for m in DIALOG_MARKERS)
+                or any(re.match(r"[│\s]*Do you want", l) for l in lines)
+                or any(re.search(r"❯\s*\d+\.", l) for l in lines))
+
+    rules = [i for i, l in enumerate(plain) if _is_rule(l)]
+    box = None
+    if len(rules) >= 2:
+        top, bottom = rules[-2], rules[-1]
+        first = next((i for i in range(top + 1, bottom) if "❯" in plain[i]), None)
+        if first is not None:
+            box = (top, bottom, first)
+    if box is None:
+        # No input box: a dialog (trust, permission, picker) or something unrecognized has replaced it.
+        tail = plain[-30:]
+        if dialog(tail):
+            return "blocked"
+        if "esc to interrupt" in "\n".join(tail).lower():
+            return "busy"
+        return "unknown"
+    top, bottom, first = box
+    # Dialogs are drawn in │-framed boxes; unframed text just above the input box is transcript prose.
+    above = plain[max(0, top - 15):top]
+    framed = [l for l in above if l.lstrip().startswith("│")]
+    if (dialog(plain[top:]) or dialog(framed)
+            or any(re.search(r"❯\s*\d+\.", l) for l in above)):
+        return "blocked"
+    # The spinner line ("✻ Working… (esc to interrupt)") sits just above the box; the footer is below it.
+    if "esc to interrupt" in "\n".join(plain[max(0, top - 3):]).lower():
+        return "busy"
+    if any(re.search(r"\bRunning\b", l) for l in plain[bottom + 1:]):
+        return "busy"  # background agents / tasks listed under the input box
+    if _undimmed(raw[first].split("❯", 1)[1]):
+        return "draft"
+    if any(_undimmed(raw[i]) for i in range(top + 1, bottom) if i != first):
+        return "draft"
+    return "idle"
+
+
 def pick_tmux_session(explicit: str | None) -> str:
     name = explicit or os.environ.get("CLAUDE_MATRIX_TMUX_SESSION")
     if name:
+        if tmux("has-session", "-t", f"={name}", check=False).returncode != 0:
+            # e.g. after a reboot the tmux server is gone: recreate the session
+            r = tmux("new-session", "-d", "-s", name, check=False)
+            if r.returncode != 0:
+                die(f"could not create tmux session {name}: {r.stderr.strip()}")
         return name
     if os.environ.get("TMUX"):
         r = tmux("display-message", "-p", "#S", check=False)
@@ -220,6 +481,94 @@ def pick_tmux_session(explicit: str | None) -> str:
     if r.returncode != 0:
         die(f"could not create tmux session: {r.stderr.strip()}")
     return "claude"
+
+
+def resolve_target(arg: str) -> Path:
+    """Map '<dir|name>' to a project path, or die listing candidates."""
+    if "/" in arg or arg[:1] in ("~", "."):
+        d = Path(arg).expanduser().resolve()
+        if not d.is_dir():
+            die(f"{d} is not a directory")
+        return project_dir(d)
+    found = lookup_name(arg)
+    if found:
+        return found
+    known = sorted({Path(k).name for k in [*load_registry(), *load_rooms()]} | {p.name for p in find_all_running()})
+    die(f"no project named '{arg}'" + (f" (known: {', '.join(known)})" if known else ""))
+
+
+def launch_window(project: Path, session: str, extra, prompt, cont: bool):
+    """Create the tmux window; returns (window_id, pane_id, label)."""
+    script = os.path.realpath(__file__)
+    # "--" ends option parsing: claude's --dangerously-load-development-channels takes a variadic list
+    # and would otherwise swallow the prompt as a channel name.
+    parts = [script, *(["--continue"] if cont else []), *extra] + (["--", prompt] if prompt else [])
+    cmd = f"cd {shlex.quote(str(project))} && {' '.join(shlex.quote(p) for p in parts)}; exec \"${{SHELL:-bash}}\""
+    r = tmux("new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", f"{session}:", "-n", project.name,
+             "-c", str(project), cmd, check=False)
+    if r.returncode != 0:
+        die(f"tmux new-window failed: {r.stderr.strip()}")
+    wid, pane = r.stdout.split()
+    tmux("set-option", "-w", "-t", wid, "@claude-matrix", "1", check=False)  # mark as ours (cleanup may kill it)
+    return wid, pane, f"{session}:{project.name} ({pane})"
+
+
+def wait_ready(pane: str, label: str, project: Path, cont: bool) -> str:
+    """Poll the new pane: 'ready' | 'trust' | 'timeout' | 'noconv'."""
+    sent_enter = False
+    text = ""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        cap = tmux("capture-pane", "-e", "-p", "-t", pane, check=False)
+        if cap.returncode != 0:
+            die(f"tmux pane {label} went away: {cap.stderr.strip()}")
+        text = ANSI_RE.sub("", cap.stdout)
+        # --continue redraws the old transcript, which may mention this text: require claude to be gone too
+        if cont and "No conversation found to continue" in text and not claude_in_pane(pane):
+            return "noconv"
+        if "Yes, I trust this folder" in text:
+            print(f"claude-matrix: {label} is waiting on the workspace trust prompt for {project}; answer it in tmux")
+            return "trust"
+        if "I am using this for local development" in text and not sent_enter:
+            tmux("send-keys", "-t", pane, "Enter", check=False)
+            sent_enter = True
+        # A resumed long transcript can scroll the channels banner off screen, so a live input box after
+        # the dev-channels prompt also counts as ready.
+        if "Channels (experimental)" in text or (
+                sent_enter and "local development" not in text
+                and classify_text(cap.stdout) in ("idle", "busy", "draft")):
+            room = load_rooms().get(str(project), {}).get("room_id", "unknown")
+            print(f"claude-matrix: spawned {label} for {project} (room {room})")
+            return "ready"
+    print(f"claude-matrix: warning: timed out waiting for {label} to become ready; last output:", file=sys.stderr)
+    lines = [l for l in text.splitlines() if l.strip()]
+    print("\n".join(lines[-15:]), file=sys.stderr)
+    return "timeout"
+
+
+def do_spawn(project: Path, *, prompt=None, tmux_session=None, extra=(), force=False, cont=False) -> str:
+    """Start a session for project in a new tmux window. Returns 'ready' | 'trust' | 'timeout'."""
+    if not shutil.which("tmux"):
+        die("tmux is not installed")
+    if not project.is_dir():
+        die(f"{project} does not exist")
+    with lifecycle_lock():
+        if not force:  # checked inside the lock so concurrent spawns can't both pass
+            pid = find_running(project)
+            if pid:
+                die(f"a claude-matrix session is already running for {project} (pid {pid}); use --force to start another")
+        session = pick_tmux_session(tmux_session)
+        cleanup_stale_windows(project)
+        wid, pane, label = launch_window(project, session, extra, prompt, cont)
+        register(project, session, extra)
+        outcome = wait_ready(pane, label, project, cont)
+        if outcome == "noconv":
+            print(f"claude-matrix: no previous conversation in {project}; starting fresh", file=sys.stderr)
+            tmux("kill-window", "-t", wid, check=False)
+            wid, pane, label = launch_window(project, session, extra, prompt, False)
+            outcome = wait_ready(pane, label, project, False)
+    return outcome
 
 
 def spawn(args: list) -> None:
@@ -249,11 +598,16 @@ def spawn(args: list) -> None:
         else:
             die(f"spawn: unexpected argument {a}")
     if not target:
-        die("usage: claude-matrix spawn <dir> [--create] [--prompt TEXT] [--tmux-session NAME] [--force] [-- claude args...]")
+        die("usage: claude-matrix spawn <dir|name> [--create] [--prompt TEXT] [--tmux-session NAME] [--force] [-- claude args...]")
     if not shutil.which("tmux"):
         die("tmux is not installed")
 
-    d = Path(target).expanduser().resolve()
+    bare = "/" not in target and target[:1] not in ("~", ".")
+    d = lookup_name(target) if bare else None  # known projects win over a cwd-relative path
+    if d is None:
+        if bare and os.environ.get("CLAUDE_MATRIX_FROM_DAEMON") and not create:
+            die(f"no project named '{target}'")  # the daemon's cwd is meaningless: never treat names as paths
+        d = Path(target).expanduser().resolve()
     if not d.is_dir():
         if not create:
             die(f"{d} does not exist (use --create to make it)")
@@ -262,77 +616,784 @@ def spawn(args: list) -> None:
         if r.returncode != 0:
             die(f"git init failed in {d}: {r.stderr.strip()}")
         print(f"claude-matrix: created {d}", file=sys.stderr)
-    project = project_dir(d)
+    do_spawn(project_dir(d), prompt=prompt, tmux_session=tmux_session, extra=extra, force=force)
 
-    if not force:
+
+# ---- lifecycle -------------------------------------------------------------
+
+def session_state(pid, panes: dict | None = None):
+    """(state, pane_id|None, target|None) for a running pid (or None = down)."""
+    if not pid:
+        return "down", None, None
+    pane = session_pane(pid, panes)
+    if not pane:
+        return "running (no tmux)", None, None
+    return classify(pane[0]), pane[0], pane[1]
+
+
+def cleanup_window(pane: str) -> None:
+    """Kill the pane's window only if the launcher created it, it has one pane, and claude is gone."""
+    r = tmux("display-message", "-p", "-t", pane, "#{window_id} #{window_panes} #{@claude-matrix}", check=False)
+    if r.returncode != 0:
+        return  # already gone
+    fields = r.stdout.split()
+    if len(fields) == 3 and fields[2] == "1" and fields[1] == "1" and not claude_in_pane(pane):
+        tmux("kill-window", "-t", fields[0], check=False)
+
+
+def cleanup_stale_windows(project: Path) -> None:
+    """Close leftover launcher windows for project whose claude is gone (e.g. after a crash)."""
+    r = tmux("list-panes", "-a", "-F", "#{pane_id}\t#{window_name}\t#{@claude-matrix}", check=False)
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        pane, name, tag = (line.split("\t") + ["", ""])[:3]
+        if name == project.name and tag == "1":
+            cleanup_window(pane)
+
+
+def graceful_exit(pid: int) -> str:
+    """Re-check idleness, type /exit and wait for the process to go. Never kills.
+
+    Returns 'ok', 'uncertain' (typed but it didn't exit; input cleared), or the non-idle state.
+    """
+    sp = session_pane(pid)
+    if not sp:
+        return "running (no tmux)"
+    pane = sp[0]
+    state = classify(pane)  # fresh, immediately before typing
+    if state != "idle":
+        return state
+    tmux("send-keys", "-t", pane, "-l", "/exit", check=False)
+    time.sleep(0.3)
+    tmux("send-keys", "-t", pane, "Enter", check=False)
+    deadline = time.monotonic() + EXIT_WAIT
+    while time.monotonic() < deadline:
+        if not proc_alive(pid):
+            time.sleep(0.5)
+            try:
+                cleanup_window(pane)
+            except Exception as e:
+                print(f"claude-matrix: warning: window cleanup failed: {e}", file=sys.stderr)
+            return "ok"
+        time.sleep(0.5)
+    tmux("send-keys", "-t", pane, "C-u", check=False)  # don't leave '/exit' sitting in the input
+    return "uncertain"
+
+
+def wait_idle(project: Path, timeout: float = IDLE_WAIT, interval: float = 5) -> bool:
+    """Poll until the project's session is idle (or gone). False on timeout."""
+    deadline = time.monotonic() + timeout
+    while True:
+        pid = find_running(project)
+        if not pid:
+            return True
+        state, _, _ = session_state(pid)
+        if state == "idle":
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def restart_session(project: Path, tmux_session, args, wait: bool = False) -> str:
+    """Exit (if running and idle) and respawn with --continue. Returns a one-line result."""
+    try:
         pid = find_running(project)
         if pid:
-            die(f"a claude-matrix session is already running for {project} (pid {pid}); use --force to start another")
+            state, pane, target = session_state(pid)
+            if pane is None:
+                return "skipped: running outside tmux"
+            tmux_session = tmux_session or target.split(":", 1)[0]
+            if state != "idle":
+                if not wait:
+                    return f"skipped: {state}"
+                if not wait_idle(project):  # not holding the lock while waiting
+                    return "skipped: still not idle after 30 min"
+        status, go = None, False
+        with lifecycle_lock(), deferred_signals():
+            pid = find_running(project)
+            try:
+                if pid:
+                    res = graceful_exit(pid)
+                    if res == "ok":
+                        go = True
+                    elif res == "uncertain":
+                        status = f"uncertain (check window {session_pane(pid)[0] if session_pane(pid) else '?'})"
+                    else:
+                        status = f"skipped: {res}"
+                else:
+                    go = True
+            finally:
+                if go:  # the old session is gone: always bring one back
+                    outcome = do_spawn(project, tmux_session=tmux_session, extra=args, cont=True)
+        if status:
+            return status
+        return f"restarted ({outcome})" if pid else f"started ({outcome})"
+    except SystemExit:
+        return "failed (see message above)"
+    except Exception as e:
+        return f"failed: {e!r}"
 
-    session = pick_tmux_session(tmux_session)
-    script = os.path.realpath(__file__)
-    # "--" ends option parsing: claude's --dangerously-load-development-channels takes a variadic list
-    # and would otherwise swallow the prompt as a channel name.
-    parts = [script, *extra] + (["--", prompt] if prompt else [])
-    cmd = f"cd {shlex.quote(str(project))} && {' '.join(shlex.quote(p) for p in parts)}; exec \"${{SHELL:-bash}}\""
-    r = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"{session}:", "-n", project.name,
-             "-c", str(project), cmd, check=False)
-    if r.returncode != 0:
-        die(f"tmux new-window failed: {r.stderr.strip()}")
-    wid = r.stdout.strip()
-    label = f"{session}:{project.name} ({wid})"
 
-    sent_enter = False
-    text = ""
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        time.sleep(0.5)
-        cap = tmux("capture-pane", "-p", "-t", wid, check=False)
-        if cap.returncode != 0:
-            die(f"tmux window {label} went away: {cap.stderr.strip()}")
-        text = cap.stdout
-        if "Yes, I trust this folder" in text:
-            print(f"claude-matrix: {label} is waiting on the workspace trust prompt for {project}; answer it in tmux")
-            return
-        if "I am using this for local development" in text and not sent_enter:
-            tmux("send-keys", "-t", wid, "Enter", check=False)
-            sent_enter = True
-        if "Channels (experimental)" in text:
-            room = load_rooms().get(str(project), {}).get("room_id", "unknown")
-            print(f"claude-matrix: spawned {label} for {project} (room {room})")
-            return
-    print(f"claude-matrix: warning: timed out waiting for {label} to become ready; last output:", file=sys.stderr)
-    lines = [l for l in text.splitlines() if l.strip()]
-    print("\n".join(lines[-15:]), file=sys.stderr)
+def parse_lifecycle(args: list, want_target: bool, name: str):
+    """Parse '[<target>] [--wait] [--detach] [-- claude args]' -> (target, wait, new_args, detach).
+
+    new_args is None when no '--' was given and [] for a bare '--' (clears the registered args).
+    """
+    target, wait, detach, new_args = None, False, False, None
+    args = list(args)
+    while args:
+        a = args.pop(0)
+        if a == "--":
+            new_args = args
+            break
+        if a == "--wait":
+            wait = True
+        elif a == "--detach":
+            detach = True
+        elif a.startswith("-"):
+            die(f"{name}: unknown option {a}")
+        elif want_target and target is None:
+            target = a
+        else:
+            die(f"{name}: unexpected argument {a}")
+    if want_target and not target:
+        die(f"usage: claude-matrix {name} <dir|name> [--wait] [--detach] [-- claude args...]")
+    return target, wait, new_args, detach
+
+
+def restart_many(targets: list, wait: bool, new_args) -> None:
+    reg = load_registry()
+    running = find_all_running()
+    panes = pane_map()
+    me = self_project()
+    for project in targets:  # adopt running sessions; apply new args
+        ent = reg.get(str(project))
+        if ent is None and project in running:
+            pane = session_pane(running[project], panes)
+            if pane:
+                a = new_args if new_args is not None else adopted_args(running[project])
+                register(project, pane[1].split(":", 1)[0], a)
+        elif ent is not None and new_args is not None:
+            register(project, ent.get("tmux_session"), new_args)
+    reg = load_registry()
+    for project in targets:
+        if project == me:
+            continue
+        ent = reg.get(str(project), {})
+        args = new_args if new_args is not None else ent.get("args", [])
+        res = restart_session(project, ent.get("tmux_session"), args, wait)
+        print(f"{project.name}: {res}  [{project}]", flush=True)
+    if me in targets:
+        cmd = [os.path.realpath(__file__), "_restart-self", str(me), *(["--"] + new_args if new_args is not None else [])]
+        subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"{me.name}: this session will restart after its current turn  [{me}]", flush=True)
+
+
+def all_projects() -> list:
+    seen = {Path(k) for k in load_registry()} | set(find_all_running())
+    return sorted(seen)
+
+
+def cmd_restart(args: list) -> None:
+    target, wait, new_args, detach = parse_lifecycle(args, True, "restart")
+    project = resolve_target(target)
+    if maybe_detach("restart", args, detach):
+        return
+    restart_many([project], wait, new_args)
+
+
+def cmd_restart_all(args: list) -> None:
+    _, wait, new_args, detach = parse_lifecycle(args, False, "restart-all")
+    if maybe_detach("restart-all", args, detach):
+        return
+    targets = all_projects()
+    if not targets:
+        print("restart-all: no sessions")
+        return
+    restart_many(targets, wait, new_args)
+
+
+def cmd_restart_self(args: list) -> None:
+    """Hidden: wait for this project's session to finish its turn, then restart it."""
+    if not args:
+        die("usage: _restart-self <project> [-- claude args...]")
+    project = Path(args[0])
+    new_args = args[2:] if len(args) > 1 and args[1] == "--" else None
+    CHANNELS_DIR.mkdir(parents=True, exist_ok=True)
+    with open(SELF_LOG, "a", buffering=1) as log:
+        sys.stdout = sys.stderr = log
+        stamp = lambda: time.strftime("%Y-%m-%d %H:%M:%S")
+        print(f"[{stamp()}] _restart-self {project}: waiting for the session to go idle")
+        deadline = time.monotonic() + IDLE_WAIT
+        while True:
+            seen_busy, idle_n, ok = False, 0, False
+            while time.monotonic() < deadline:
+                pid = find_running(project)
+                if not pid:
+                    ok = True
+                    break
+                state, _, _ = session_state(pid)
+                if state == "busy":
+                    seen_busy, idle_n = True, 0
+                elif state == "idle":
+                    idle_n += 1
+                    if seen_busy or idle_n >= 2:
+                        ok = True
+                        break
+                else:
+                    idle_n = 0
+                time.sleep(5)
+            if not ok:
+                print(f"[{stamp()}] gave up after 30 min without an idle session")
+                return
+            ent = load_registry().get(str(project))
+            if ent is None and not find_running(project):
+                print(f"[{stamp()}] {project} was unregistered (stop wins); not respawning")
+                return
+            ent = ent or {}
+            res = restart_session(project, ent.get("tmux_session"),
+                                  new_args if new_args is not None else ent.get("args", []))
+            print(f"[{stamp()}] {project.name}: {res}")
+            if not res.startswith("skipped") or "outside tmux" in res:
+                return
+            time.sleep(5)  # went busy again: back to waiting
+
+
+def cmd_up(args: list) -> None:
+    if args:
+        die("usage: claude-matrix up")
+    reg = load_registry()
+    running = find_all_running()
+    down = [Path(k) for k in sorted(reg) if Path(k) not in running]
+    if not down:
+        print(UP_NOTHING)
+        return
+    for project in down:
+        ent = reg[str(project)]
+        try:
+            outcome = do_spawn(project, tmux_session=ent.get("tmux_session"), extra=ent.get("args", []), cont=True)
+            print(f"{project.name}: started ({outcome})  [{project}]")
+        except SystemExit:
+            print(f"{project.name}: failed (see message above)  [{project}]")
+
+
+def cmd_stop(args: list) -> None:
+    if len(args) != 1 or args[0].startswith("-"):
+        die("usage: claude-matrix stop <dir|name>")
+    project = resolve_target(args[0])
+    pid = find_running(project)
+    if pid:
+        with lifecycle_lock(), deferred_signals():
+            pid = find_running(project)
+            res = graceful_exit(pid) if pid else "ok"
+        if res == "uncertain":
+            die(f"{project} did not exit within {EXIT_WAIT}s (uncertain; check its tmux window); left registered")
+        if res != "ok":
+            die(f"{project} is {res}; refusing to stop it (try again when idle)")
+    removed = unregister(project)
+    print(f"{project.name}: {'stopped' if pid else 'not running'}{', unregistered' if removed else ''}  [{project}]")
+
+
+def cmd_status(args: list) -> None:
+    if args:
+        die("usage: claude-matrix status")
+    reg = load_registry()
+    running = find_all_running()
+    rooms = load_rooms()
+    panes = pane_map()
+    rows = []
+    for project in all_projects():
+        key = str(project)
+        state, _, target = session_state(running.get(project), panes)
+        mark = "*" if project in running and key not in reg else " "
+        rows.append((mark + state, key, target or "-", rooms.get(key, {}).get("room_id", "-")))
+    if not rows:
+        print("no sessions")
+        return
+    head = ("STATE", "PROJECT", "TMUX", "ROOM")
+    widths = [max(len(r[i]) for r in rows + [head]) for i in range(3)]
+    for r in [head] + rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r[:3], widths)) + "  " + r[3])
+    if any(r[0].startswith("*") for r in rows):
+        print("* running but not registered (restart-all adopts it)")
+
+
+# ---- control daemon --------------------------------------------------------
+
+HELP = """claude-matrix commands:
+!status                              list sessions
+!spawn <dir|name> [--create] [prompt...]   start a session (--create: absolute path, mkdir + git init)
+!restart <dir|name> [--wait]         restart an idle session, resuming its last conversation
+!restart-all [--wait]                restart every session
+!stop <dir|name>                     exit an idle session and unregister it
+!up                                  start registered sessions that are down
+!help                                this message"""
+LONG_CMDS = {"spawn", "restart", "restart-all", "up"}
+LIFECYCLE_CMDS = LONG_CMDS | {"stop"}
+MAX_REPLY = 3500
+
+
+def parse_command(body: str):
+    """'!cmd a b c' -> ('cmd', ['a', 'b', 'c']), or None if body isn't a command."""
+    body = (body or "").strip()
+    if not body.startswith("!"):
+        return None
+    parts = body[1:].split()
+    if not parts:
+        return None
+    return parts[0].lower(), parts[1:]
+
+
+def command_argv(cmd: str, argv: list):
+    """Translate a parsed command into launcher argv, or return an error string."""
+    def target_only(extra_flags=()):
+        flags = [a for a in argv if a.startswith("-")]
+        pos = [a for a in argv if not a.startswith("-")]
+        if len(pos) != 1 or any(f not in extra_flags for f in flags):
+            return None
+        return pos[0], flags
+
+    if cmd == "status":
+        return ["status"] if not argv else "usage: !status"
+    if cmd == "up":
+        return ["up"] if not argv else "usage: !up"
+    if cmd == "restart-all":
+        if all(a == "--wait" for a in argv):
+            return ["restart-all", *argv]
+        return "usage: !restart-all [--wait]"
+    if cmd == "restart":
+        t = target_only(("--wait",))
+        return ["restart", t[0], *t[1]] if t else "usage: !restart <dir|name> [--wait]"
+    if cmd == "stop":
+        t = target_only()
+        return ["stop", t[0]] if t else "usage: !stop <dir|name>"
+    if cmd == "spawn":
+        create, i, target = False, 0, None
+        while i < len(argv):
+            a = argv[i]
+            if a == "--create":
+                create = True
+            elif a.startswith("-"):
+                return f"!spawn: unknown option {a}"
+            elif target is None:
+                target = a
+            else:
+                break
+            i += 1
+        prompt = " ".join(argv[i:])
+        if not target:
+            return "usage: !spawn <dir|name> [--create] [prompt words...]"
+        if create and target[:1] not in ("/", "~"):
+            return "!spawn --create needs an absolute path"
+        return ["spawn", target, *(["--create"] if create else []), *(["--prompt", prompt] if prompt else [])]
+    return f"unknown command !{cmd} (try !help)"
+
+
+def format_notice(text: str, ok: bool) -> dict:
+    """m.notice content: text trimmed to MAX_REPLY, HTML-escaped <pre><code>; failures get a ⚠️ prefix."""
+    text = text.strip() or "(no output)"
+    if len(text) > MAX_REPLY:
+        text = "...(truncated)\n" + text[-MAX_REPLY:]
+    prefix = "" if ok else "⚠️ command failed"
+    return {
+        "msgtype": "m.notice",
+        "body": f"{prefix}\n{text}" if prefix else text,
+        "format": "org.matrix.custom.html",
+        "formatted_body": f"{prefix}<pre><code>{html.escape(text)}</code></pre>",
+    }
+
+
+def dlog(msg: str) -> None:
+    print(f"claude-matrix: {msg}", file=sys.stderr, flush=True)
+
+
+def post(mx: Matrix, room_id: str, content: dict) -> None:
+    txn = f"cm{time.time_ns()}"
+    mx.call("PUT", f"/rooms/{mx.q(room_id)}/send/m.room.message/{txn}", content, soft=True)
+
+
+def run_self(argv: list):
+    """Run the launcher as a subprocess; returns (ok, combined output). Lifecycle commands have no timeout."""
+    timeout = None if argv[0] in LIFECYCLE_CMDS else 120
+    try:
+        r = subprocess.run([sys.executable, os.path.realpath(__file__), *argv], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=timeout,
+                           env=dict(os.environ, CLAUDE_MATRIX_FROM_DAEMON="1"))
+    except subprocess.TimeoutExpired:
+        return False, f"{argv[0]} timed out"
+    return r.returncode == 0, (r.stdout + r.stderr)
+
+
+def handle_command(mx: Matrix, room_id: str, cmd: str, argv: list) -> None:
+    if cmd == "help":
+        post(mx, room_id, format_notice(HELP, True))
+        return
+    spec = command_argv(cmd, argv)
+    if isinstance(spec, str):
+        post(mx, room_id, format_notice(spec, False))
+        return
+    if cmd in LONG_CMDS:
+        post(mx, room_id, {"msgtype": "m.notice", "body": f"⏳ running {cmd}…"})
+    dlog(f"running: {' '.join(spec)}")
+    ok, out = run_self(spec)
+    post(mx, room_id, format_notice(out, ok))
+
+
+def ensure_control_room(mx: Matrix, env: dict, owners: list) -> str:
+    space_id = mx.space(env)
+    room_id = _load_json(CONTROL_FILE).get("room_id")
+    if room_id:
+        mx.join(room_id)
+    else:
+        room_id = mx.create_room("Claude control", "Control room for claude-matrix sessions (!help)", owners, space_id)
+        _atomic_write(CONTROL_FILE, {"room_id": room_id})
+        dlog(f"created control room {room_id}; invited {', '.join(owners)}")
+    mx.prepare_room(room_id, owners, space_id)
+    return room_id
+
+
+def sync_once(mx: Matrix, room_id: str, since, timeout_ms: int):
+    flt = {
+        "presence": {"types": []},
+        "account_data": {"types": []},
+        "room": {
+            "rooms": [room_id],
+            "timeline": {"types": ["m.room.message"], "limit": 50},
+            "state": {"types": []},
+            "ephemeral": {"types": []},
+            "account_data": {"types": []},
+        },
+    }
+    path = f"/sync?filter={mx.q(json.dumps(flt))}&timeout={timeout_ms}" + (f"&since={mx.q(since)}" if since else "")
+    return mx.call("GET", path, soft=True, timeout=45)
+
+
+def allowed_users() -> set:
+    return set(_load_json(CHANNELS_DIR / "access.json").get("allowedUsers", []))
+
+
+def daemon(args: list) -> None:
+    if args:
+        die("usage: claude-matrix daemon")
+    if not shutil.which("tmux"):
+        die("tmux is not installed")
+    env = load_env()
+    mx = Matrix(env)
+    owners = load_owners()
+    dlog("daemon starting")
+    room_id = ensure_control_room(mx, env, owners)
+    dlog(f"control room {room_id}")
+
+    backoff, since = 5, None
+    while since is None:  # discard history: commands sent while down are not replayed
+        resp = sync_once(mx, room_id, None, 0)
+        if resp is not None and resp.get("next_batch"):
+            since = resp["next_batch"]
+        else:
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+    jobs: "queue.Queue" = queue.Queue()
+    threading.Thread(target=worker, args=(jobs,), daemon=True).start()
+    jobs.put(lambda: startup_up(mx, room_id))
+
+    backoff = 5
+    while True:
+        resp = sync_once(mx, room_id, since, 30000)
+        if resp is None:
+            dlog(f"sync failed; retrying in {backoff}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+            continue
+        backoff = 5
+        since = resp.get("next_batch") or since
+        events = resp.get("rooms", {}).get("join", {}).get(room_id, {}).get("timeline", {}).get("events", [])
+        for ev in events:
+            try:
+                content = ev.get("content") or {}
+                if ev.get("type") != "m.room.message" or ev.get("sender") == mx.bot:
+                    continue
+                if content.get("msgtype") != "m.text" or ev.get("sender") not in allowed_users():
+                    continue
+                parsed = parse_command(content.get("body", ""))
+                if not parsed:
+                    continue
+                cmd, argv = parsed
+                if cmd in LIFECYCLE_CMDS:
+                    jobs.put(lambda c=cmd, a=argv: handle_command(mx, room_id, c, a))
+                else:
+                    handle_command(mx, room_id, cmd, argv)
+            except Exception as e:  # never let one bad message kill the daemon
+                dlog(f"error handling event {ev.get('event_id')}: {e!r}")
+
+
+def install_service(args: list) -> None:
+    if args:
+        die("usage: claude-matrix install-service")
+    unit = unit_text(os.path.realpath(__file__), service_path(), str(Path.home()))
+    path = Path.home() / ".config/systemd/user/claude-matrix.service"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(unit)
+    print(f"claude-matrix: wrote {path}")
+    # restart (not just enable --now) so a reinstall picks up the new unit and code; KillMode=process keeps tmux alive
+    for cmd in (["daemon-reload"], ["enable", "claude-matrix.service"], ["restart", "claude-matrix.service"]):
+        r = subprocess.run(["systemctl", "--user", *cmd], capture_output=True, text=True)
+        if r.returncode != 0:
+            die(f"systemctl --user {' '.join(cmd)} failed: {r.stderr.strip()}")
+    print("claude-matrix: service enabled and started")
+    print("  status: systemctl --user status claude-matrix")
+    print("  logs:   journalctl --user -u claude-matrix -f")
+    print("claude-matrix: note: PATH is frozen at install time; rerun install-service after changing it")
+    user = os.environ.get("USER") or Path.home().name
+    r = subprocess.run(["loginctl", "show-user", user, "-p", "Linger"], capture_output=True, text=True)
+    if r.stdout.strip() != "Linger=yes":
+        print(f"claude-matrix: warning: lingering is off, so the daemon won't start at boot until you log in.\n"
+              f"  enable it with: loginctl enable-linger {user}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def flock(name: str, announce: str | None = None):
+    """Blocking exclusive advisory lock on CHANNELS_DIR/<name>."""
+    CHANNELS_DIR.mkdir(parents=True, exist_ok=True)
+    with open(CHANNELS_DIR / name, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if announce:
+                print(f"claude-matrix: {announce}", file=sys.stderr, flush=True)
+            fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+_lifecycle_depth = 0
+
+
+@contextlib.contextmanager
+def lifecycle_lock():
+    """Global exit/respawn lock; re-entrant within this process."""
+    global _lifecycle_depth
+    if _lifecycle_depth:
+        _lifecycle_depth += 1
+        try:
+            yield
+        finally:
+            _lifecycle_depth -= 1
+        return
+    with flock("lifecycle.lock", "waiting for another claude-matrix lifecycle operation..."):
+        _lifecycle_depth = 1
+        try:
+            yield
+        finally:
+            _lifecycle_depth = 0
+
+
+@contextlib.contextmanager
+def deferred_signals():
+    """Defer SIGTERM/SIGHUP until the block (an exit+respawn) finishes, then re-deliver."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    got: list = []
+    sigs = (signal.SIGTERM, signal.SIGHUP)
+    old = {s: signal.signal(s, lambda n, f: got.append(n)) for s in sigs}
+    try:
+        yield
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+        if got:
+            os.kill(os.getpid(), got[0])
+
+
+def sanitize_args(args) -> list:
+    """Reduce claude args to ones safe to replay on every restart."""
+    out, i, args = [], 0, [a for a in args if a]  # /proc cmdline ends with NUL, leaving an empty string
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break  # positional prompt follows
+        if a in ("--new-room", "--list", "--continue", "-c") or a.startswith("--resume="):
+            i += 1
+        elif a in ("--resume", "-r"):
+            i += 1
+            if i < len(args) and not args[i].startswith("-"):
+                i += 1
+        else:
+            out.append(a)
+            i += 1
+    return out
+
+
+def adopted_args(pid: int) -> list:
+    """Original extra claude args of a running session, from /proc/<pid>/cmdline."""
+    try:
+        argv = (PROC / str(pid) / "cmdline").read_bytes().decode(errors="replace").split("\0")
+    except OSError:
+        return []
+    if CHANNEL_SPEC in argv:
+        return sanitize_args(argv[argv.index(CHANNEL_SPEC) + 1:])
+    return []
+
+
+def claude_in_pane(pane: str) -> bool:
+    """True if a claude-matrix session process runs under the given tmux pane."""
+    panes = pane_map()
+    for pid in find_all_running().values():
+        sp = session_pane(pid, panes)
+        if sp and sp[0] == pane:
+            return True
+    return False
+
+
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+DIM_RE = re.compile(r"\x1b\[2m.*?\x1b\[(?:0|22)?m")
+DIALOG_MARKERS = ("yes, i trust this folder", "i am using this for local development",
+                  "enter to confirm", "esc to cancel")
+
+
+def _is_rule(line: str) -> bool:
+    s = line.strip()
+    return s.startswith("─") and s.count("─") >= 10
+
+
+def _undimmed(raw: str) -> str:
+    return ANSI_RE.sub("", DIM_RE.sub("", raw)).strip()
+
+
+def lookup_name(arg: str):
+    """Path of the unique known project with this basename, None if none; dies if ambiguous."""
+    tiers = (
+        {Path(k) for k in load_registry()} | set(find_all_running()),
+        {Path(k) for k in load_rooms()},
+    )
+    for tier in tiers:
+        matches = sorted(p for p in tier if p.name == arg)
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            die(f"'{arg}' is ambiguous: " + ", ".join(str(m) for m in matches))
+    return None
+
+
+def maybe_detach(cmd: str, args: list, detach: bool) -> bool:
+    """Re-exec this restart in the background (so a tool/daemon timeout can't kill it half way)."""
+    me = self_project()
+    if os.environ.get("CLAUDE_MATRIX_DETACHED") or not (detach or me):
+        return False
+    argv = [a for a in args if a != "--detach"]
+    CHANNELS_DIR.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, CLAUDE_MATRIX_DETACHED="1")
+    if me:
+        env["CLAUDE_MATRIX_SELF"] = str(me)  # ancestry is lost once detached
+    with open(RESTART_LOG, "a") as log:
+        log.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {cmd} {' '.join(argv)}\n")
+        subprocess.Popen([os.path.realpath(__file__), cmd, *argv], start_new_session=True, env=env,
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    print(f"claude-matrix: {cmd} running in background; log: {RESTART_LOG}")
+    return True
+
+
+def startup_up(mx: Matrix, room_id: str) -> None:
+    ok, out = run_self(["up"])
+    dlog(f"up: {out.strip()}")
+    if not (ok and out.strip().startswith(UP_NOTHING)):
+        post(mx, room_id, format_notice(out, ok))
+
+
+def worker(jobs: "queue.Queue") -> None:
+    """Runs lifecycle commands one at a time so !status/!help stay responsive."""
+    while True:
+        job = jobs.get()
+        try:
+            job()
+        except Exception as e:
+            dlog(f"job failed: {e!r}")
+
+
+def sysd_quote(s: str, exec_line: bool = False) -> str:
+    s = s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    if exec_line:
+        s = s.replace("$", "$$")
+    return f'"{s}"'
+
+
+def service_path(path_env: str | None = None) -> str:
+    """PATH for the unit, minus per-session directories Claude Code injects under ~/.claude (they go away)."""
+    claude_dir = str(Path.home() / ".claude") + os.sep
+    parts = (path_env if path_env is not None else os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")).split(os.pathsep)
+    kept = [p for p in parts if p and not (p + os.sep).startswith(claude_dir)]
+    return os.pathsep.join(dict.fromkeys(kept)) or "/usr/local/bin:/usr/bin:/bin"
+
+
+def unit_text(script: str, path_env: str, home: str) -> str:
+    return f"""[Unit]
+Description=claude-matrix control daemon
+
+[Service]
+ExecStart={sysd_quote(script, True)} daemon
+Restart=always
+RestartSec=10
+# Don't kill the tmux server (and every claude session in it) when the daemon stops or restarts.
+KillMode=process
+Environment={sysd_quote('PATH=' + path_env)}
+Environment={sysd_quote('HOME=' + home)}
+
+[Install]
+WantedBy=default.target
+"""
+
+
+COMMANDS = {
+    "spawn": spawn,
+    "status": cmd_status,
+    "stop": cmd_stop,
+    "restart": cmd_restart,
+    "restart-all": cmd_restart_all,
+    "up": cmd_up,
+    "daemon": daemon,
+    "install-service": install_service,
+    "_restart-self": cmd_restart_self,
+}
 
 
 def main() -> None:
     args = sys.argv[1:]
-    if args and args[0] == "spawn":
-        return spawn(args[1:])
-    room_arg, new_room = None, False
-    while args and args[0] in ("--room", "--new-room", "--list"):
-        flag = args.pop(0)
-        if flag == "--list":
-            for path, info in sorted(load_rooms().items()):
-                print(f"{info['room_id']}  {path}")
-            return
-        if flag == "--new-room":
+    if args and args[0] in COMMANDS:
+        return COMMANDS[args[0]](args[1:])
+    room_arg, new_room, list_rooms = None, False, False
+    rest: list = []
+    while args:  # launcher flags may appear anywhere before a bare "--"
+        a = args.pop(0)
+        if a == "--":
+            rest.append(a)
+            rest += args
+            break
+        if a == "--list":
+            list_rooms = True
+        elif a == "--new-room":
             new_room = True
-        else:
+        elif a == "--room":
             if not args:
                 die("--room needs a value")
             room_arg = args.pop(0)
+        else:
+            rest.append(a)
+    args = rest
+    if list_rooms:
+        for path, info in sorted(load_rooms().items()):
+            print(f"{info['room_id']}  {path}")
+        return
 
     if not (PLUGIN_DIR / ".mcp.json").exists():
         die(f"plugin not found at {PLUGIN_DIR} (set CLAUDE_MATRIX_PLUGIN_DIR)")
 
     env = load_env()
     mx = Matrix(env)
-    space_id = None
-    if env["MATRIX_SPACE_ID"]:
-        space_id = mx.resolve(env["MATRIX_SPACE_ID"])
-        mx.call("POST", f"/join/{mx.q(space_id)}", {}, soft=True)  # accept a pending invite to the space
+    space_id = mx.space(env)
     owners = load_owners()
     project = project_dir()
     rooms = load_rooms()
@@ -349,15 +1410,7 @@ def main() -> None:
         room_id = rooms[key]["room_id"]
         mx.join(room_id)  # idempotent; accepts a pending invite after a rejoin
 
-    if mx.encrypted(room_id):
-        die(f"{room_id} has E2EE enabled; the Matrix channel plugin only supports unencrypted rooms")
-
-    if space_id:
-        mx.link_to_space(space_id, room_id)
-
-    for user in owners:  # re-invite owners who left so the room stays reachable
-        if mx.membership(room_id, user) not in ("join", "invite"):
-            mx.call("POST", f"/rooms/{mx.q(room_id)}/invite", {"user_id": user})
+    mx.prepare_room(room_id, owners, space_id)
 
     if rooms.get(key, {}).get("room_id") != room_id:
         rooms[key] = {"room_id": room_id, "name": project.name}
