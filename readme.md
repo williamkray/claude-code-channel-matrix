@@ -76,7 +76,7 @@ claude-matrix spawn ~/Code/myproject --prompt "Look at the open issues and propo
 claude-matrix spawn ~/Code/newthing --create   # mkdir + git init first
 ```
 
-`spawn` starts a `claude-matrix` session for a directory in a new detached tmux window named after the project. It uses `--tmux-session`, then `$CLAUDE_MATRIX_TMUX_SESSION`, then the current tmux session, then the first existing one, and creates a `claude` session if there are none. It accepts the development-channels warning automatically. It does **not** answer the first-run workspace trust prompt; it reports that the window is waiting on it so a human can decide. `--prompt` becomes the new session's opening message. `spawn` refuses to start a second session for a project that already has one running unless you pass `--force`. Anything after `--` is passed through to `claude`.
+`spawn` starts a `claude-matrix` session for a directory in a new detached tmux window named after the project. It uses `--tmux-session`, then `$CLAUDE_MATRIX_TMUX_SESSION`, then the current tmux session, then the first existing one, and creates a `claude` session if there are none. It accepts the development-channels warning automatically. It does **not** answer the first-run workspace trust prompt; it reports that the window is waiting on it so a human can decide. `--prompt` becomes the new session's opening message. `spawn` exits non-zero if the new session does not become ready within 60 s (the window is left in place; the last screen lines are printed); waiting on the workspace trust prompt is not a failure. The launcher puts a `cd ... && claude-matrix ...; exec "$SHELL"` line in the new window, so a POSIX-compatible default shell (bash, zsh, sh) is required in tmux. `spawn` refuses to start a second session for a project that already has one running unless you pass `--force`. Anything after `--` is passed through to `claude`.
 
 Sessions started by the launcher get `CLAUDE_MATRIX_LAUNCHER` in their environment, and the plugin ships a `spawn` skill. Ask any session (for example from Matrix) to "spin up a session for X", and it picks the directory, runs `spawn` with your request as the opening prompt, and reports the window and room back to you.
 
@@ -85,20 +85,37 @@ Sessions started by the launcher get `CLAUDE_MATRIX_LAUNCHER` in their environme
 Every session started with `spawn` is recorded in `~/.claude/channels/matrix/registry.json` (project, tmux session, extra `claude` args), so the launcher knows which sessions *should* exist. Sessions you started by hand are shown by `status` with a `*`, and `restart-all` adopts them into the registry.
 
 ```bash
-claude-matrix status                 # state, project, tmux window and room for every session
+claude-matrix status                 # state, project, model, uptime, turn time, tmux window and room
+claude-matrix model vaycay opus      # save --model for a session and restart it (default removes it)
+claude-matrix model --all haiku      # ...for every non-paused session
+claude-matrix restart vaycay --model opus
+claude-matrix clear vaycay           # restart with a FRESH conversation (no --continue)
+claude-matrix tail vaycay 60         # last 60 lines of its screen (default 40, max 200)
+claude-matrix logs [daemon|restart|vaycay]   # daemon journal, restart log, or a session's screen
+claude-matrix send vaycay /compact keep the api notes   # slash command into an IDLE session
+claude-matrix pause vaycay           # exclude from bare up, restart-all, model --all
+claude-matrix resume vaycay          # undo pause and clear the attention flag
+claude-matrix up vaycay              # start one registered session (even if paused)
 claude-matrix stop vaycay            # /exit an idle session and unregister it
 claude-matrix restart vaycay --wait  # restart one session (e.g. to pick up a new default model)
 claude-matrix restart-all            # restart everything
 claude-matrix restart-all -- --model opus   # ...with new claude args (saved to the registry)
-claude-matrix up                     # start registered sessions that are down (boot recovery)
+claude-matrix up                     # start registered sessions that are down (boot recovery; exits 1 if any start failed)
 ```
 
-`<dir|name>` is either a path or the basename of a registered, running or known project. Ambiguous names are rejected with the candidates listed. States are `idle`, `busy` (mid-turn, or background agents running), `blocked` (a dialog or permission prompt is showing), `draft` (text in the input box), `unknown`, `running (no tmux)` and `down`. A session counts as idle only if its input box is positively found and empty (a greyed suggestion is fine), so nothing is ever typed into a dialog or over a draft.
+`<dir|name>` is either a path or the basename of a registered, running or known project. Ambiguous names are rejected with the candidates listed. States are `idle`, `busy` (mid-turn, or background agents running), `blocked` (a dialog or permission prompt is showing), `draft` (text in the input box), `unknown`, `running (no tmux)` and `down`. A session counts as idle only if its input box is positively found and empty (a greyed suggestion is fine), so nothing is ever typed into a dialog or over a draft. Background agents count as busy even after the main turn has ended: anything under the input box that looks like a task row (a `◯`/`○`/`◌`/`◉`/`⏺`/`●` line other than the `● main` header, an `<n>s/m/h ... ↓ <n>k tokens` stats line, `Running`, or the `↓ to manage` hint) is treated as busy, and so is a live spinner line (`✻ Verb… (27s ...`) within 25 lines above the input box even when the footer hint is hidden, so `restart`/`stop`/`clear`/`send` never `/exit` a session whose agent is still working. When in doubt the classifier says busy; a false busy only delays a restart.
 
-- **`stop`/`restart`** type `/exit` into idle sessions only and never kill anything. Busy or blocked sessions are skipped, or with `--wait` polled every 5 seconds for up to 30 minutes until idle.
+- **`stop`/`restart`** type `/exit` into idle sessions only and never kill anything; Enter is pressed only after the input box is re-read and holds exactly `/exit` (if a turn started meanwhile the text is cleared and the session is reported busy). Busy or blocked sessions are skipped, or with `--wait` polled every 5 seconds for up to 30 minutes until idle.
 - **`--continue`:** restarts and `up` start `claude --continue`, which resumes the most recent conversation in that directory. A directory with no earlier conversation starts fresh.
 - **Background runs:** `restart` and `restart-all` re-exec themselves detached (log: `~/.claude/channels/matrix/restart.log`) when run from inside a claude session or with `--detach`, so a tool timeout can't interrupt them half way. Once a session has exited it is always respawned, and SIGTERM/SIGHUP are deferred until that respawn finishes. A global lock serializes exits and spawns.
 - **Registered args:** only your extra `claude` args are saved; `--continue`, `--resume`, `--new-room`, `--list` and the prompt are dropped. `-- ` with nothing after it clears them. Adopted sessions have their args read from `/proc`.
+- **`model` / `--model`:** the model must be an alias (`sonnet`, `opus`, `haiku`, `opusplan`, optionally with `[1m]`), a `claude-...` id, or `default` (removes the saved `--model`). It is saved in the registry before the restart; a busy session reports `skipped: busy; model X saved, applies at next restart`. `--model` cannot be combined with `-- claude args`.
+- **`clear` vs `send /clear`:** `clear` starts a new process with a fresh conversation (the old one stays resumable with `claude --resume`; it reloads CLAUDE.md, config and model, about 15 s). `send <name> /clear` clears inside the same process and is faster.
+- **`send`** only accepts `/clear`, `/cost`, `/context` and `/compact [args]` (single line, max 200 chars), only into an idle session, only while no other lifecycle operation is running, and presses Enter only after verifying the text landed in the empty input box (otherwise it clears the box and reports); after Enter it re-checks that the box emptied (a slash menu that only autocompleted is cleared and reported as `typed but not submitted`). It waits up to 2 s for the lifecycle lock. Plain text is refused.
+- **`pause`/`resume`:** paused sessions are skipped by bare `up`, `restart-all` and `model --all` (they print `paused (skipped)`); explicit `up X`, `restart X`, `clear X` and `model X M` still work. Sessions flagged `attention` are skipped by bare `up` as well. `status` shows `[paused]` and `[attn]`.
+- **`status` columns:** `MODEL` is the running model, or `running→saved` when the registry differs; `TURN` is how long a busy session has been busy, read from the daemon's `watch.json` (`?` when the daemon hasn't written it recently).
+- **`tail`/`logs`** scrub `access_token` (also JSON-quoted), `Bearer ...`, `syt_...` and `sk-ant-...` strings and the literal `MATRIX_ACCESS_TOKEN` value on a best-effort basis; a pane can still show other secrets, so keep the control room private.
+- **Isolation env vars (dev/test harness only):** `CLAUDE_MATRIX_TMUX_SOCKET` (use `tmux -L <name>`), `CLAUDE_MATRIX_SCOPE_TMUX_SESSION` + `CLAUDE_MATRIX_SCOPE_ROOT` (only see sessions in that tmux session whose project is under the root), `CLAUDE_MATRIX_TMUX_LOG` (append every tmux command), `CLAUDE_MATRIX_DAEMON_LOG` (file for `logs daemon`). Scope mode refuses to run without a non-default socket, the scope session and a state dir under the root, never targets projects outside the root, and refuses `install-service`.
 - **Self-restart:** if the session running the command is one of the targets, it is handled last and asynchronously. A detached helper waits for the session's current turn to finish, then restarts it, logging to `~/.claude/channels/matrix/restart-self.log`.
 
 ### Control daemon
@@ -107,15 +124,21 @@ claude-matrix up                     # start registered sessions that are down (
 
 | Command | Does |
 |---|---|
-| `!status` | list sessions |
-| `!spawn <dir\|name> [--create] [prompt...]` | start a session; `--create` needs an absolute path |
-| `!restart <dir\|name> [--wait]` | restart one session |
-| `!restart-all [--wait]` | restart every session |
-| `!stop <dir\|name>` | exit and unregister a session |
-| `!up` | start registered sessions that are down |
+| `!status` | list sessions (state, model, uptime, turn time) |
+| `!spawn <dir\|name> [--create] [prompt...]` | start a session for a known project name, or a path under `spawn_roots` (default `~/Code`); `--create` makes the directory first, e.g. `!spawn ~/Code/foo --create` |
+| `!restart <name> [--wait] [--model M]` | restart one session |
+| `!restart-all [--wait] [--model M]` | restart every session (paused skipped) |
+| `!model <name\|all> <model> [--wait]` | set model and restart |
+| `!clear <name> [--wait]` | restart with a fresh conversation |
+| `!send <name> /clear\|/cost\|/context\|/compact [args]` | type a slash command into an idle session |
+| `!tail <name> [n]` | last n lines of a session's screen |
+| `!logs [daemon\|restart\|<name>]` | daemon journal, restart log or a pane |
+| `!pause <name>` / `!resume <name>` | exclude / re-include a session |
+| `!stop <name>` | exit and unregister a session |
+| `!up [name]` | start registered sessions that are down (paused/attention skipped) |
 | `!help` | list commands |
 
-Commands run the launcher itself as a subprocess and the output comes back as a notice. History is not replayed, so commands sent while the daemon was down are ignored (this avoids re-running a stale `!restart-all`). On start the daemon runs `up` and posts to the control room if it started or failed to start anything. It never restarts running sessions on its own.
+Commands run the launcher itself as a subprocess and the output comes back as a notice. History is not replayed, so commands sent while the daemon was down are ignored (this avoids re-running a stale `!restart-all`). On start the daemon runs `up` and posts to the control room if it started or failed to start anything. It never touches a *running* session on its own; it can restart a registered session that has *crashed*, but only if you opt in (see [Auto-recover and alerts](#auto-recover-and-alerts)).
 
 To run it at boot:
 
@@ -127,7 +150,43 @@ loginctl enable-linger $USER    # needed to start at boot without logging in
 
 The unit uses `KillMode=process`, so stopping or restarting the daemon doesn't kill the tmux server that holds your sessions. A tmux server started by the service (for example by `up` after a reboot) has the service's environment: `PATH` is frozen at install time and there is no SSH agent. Rerun `install-service` after changing your `PATH`.
 
-Lifecycle commands (`!spawn`, `!restart`, `!restart-all`, `!stop`, `!up`) run one at a time in a worker with no timeout, so `!status` and `!help` stay responsive while one is running. Bare names in `!spawn` only match known projects, never directories relative to the daemon's cwd.
+Lifecycle commands (`!spawn`, `!restart`, `!restart-all`, `!model`, `!clear`, `!stop`, `!up`) run one at a time in a worker with no timeout, so `!status`, `!help`, `!tail`, `!logs`, `!pause`, `!resume` and `!send` (which runs inline and refuses if a lifecycle operation holds the lock) stay responsive. A queued command that waited more than 120 s behind another operation is refused with an `expired` notice instead of running late. Every target must be a bare project name (known projects only). The one exception is `!spawn`, which also takes a path, but only a known project or a directory strictly under one of the allowed roots (see `spawn_roots` below); anything else is refused, with or without `--create`. Only one daemon runs per state dir (`daemon.lock`).
+
+#### Auto-recover and alerts
+
+A watcher thread in the daemon checks every registered session once a minute (`CLAUDE_MATRIX_WATCH_INTERVAL`, seconds, default 60). It starts only after the first successful Matrix sync and after the daemon's start-up `up` has finished, so it never races boot recovery. It posts to the control room as plain `m.notice` lines (no code block); everything that happens in one tick is combined into one message, and a message that could not be delivered is kept and re-posted when the connection is back.
+
+**Auto-recover is OFF by default.** Switch it on (and off again, live, no restart needed) in `~/.claude/channels/matrix/daemon-settings.json`:
+
+```json
+{"auto_recover": true, "busy_alert_minutes": 45}
+```
+
+`auto_recover` must be exactly `true`. The kill switch fails closed: whenever the file cannot be read or parsed (at daemon start or while running) `auto_recover` is forced off for that read (one line is logged) and `busy_alert_minutes` keeps its last good value; the next valid read applies the file again, so fixing a typo resumes recovery without a restart. `busy_alert_minutes` is a number, default 45, `0` disables the alert.
+
+`spawn_roots` (optional) is a list of absolute directories (`~` is expanded, symlinks resolved, invalid entries ignored; default `["~/Code"]`). A chat `!spawn <path>` is only accepted for a known project or a path strictly under one of these roots, for existing directories and for `--create` alike. `claude-matrix spawn` from a terminal is unrestricted.
+
+```json
+{"auto_recover": true, "spawn_roots": ["~/Code", "/srv/projects"]}
+```
+
+*What counts as a crash.* Every session window is started through a small wrapper that records claude's exit status in `exit/<hash of project path>` in the state dir (and marks the tmux window with `@claude-matrix-exitfile`); every start (the wrapper window and a hand start alike) removes the file, and a file older than the project's running process is ignored, so a stale crash code can never resurrect a session you closed on purpose. The watcher acts on that status:
+
+| Exit status | Meaning | The daemon |
+|---|---|---|
+| any non-zero except 129/130 (e.g. 137 `kill -9`/OOM, 143 SIGTERM, 1 crash) | crash | restarts it with `--continue` (only if `auto_recover` is on) and posts `a crashed (exit 137); auto-recovered` |
+| 0, 129 (SIGHUP), 130 (Ctrl-C) | you closed it (`/exit`, terminal, Ctrl-C) | one notice, no restart. Note that the next daemon restart's start-up `up` (and a bare `!up`) would start it again unless you `!pause` or `!stop` it |
+| no exit file (window killed, tmux server died, window started before the wrapper existed, or started by hand) | unknown | one `a is down (exit unknown); !up a` notice, never a restart. Boot and tmux-server loss remain the job of the start-up `up`. `restart-all` refreshes old windows so they record exit codes |
+
+A fatal error that makes claude exit with status 0 is therefore not recovered. A session must be down on two consecutive ticks (60-120 s) before anything is done, so a restart you are running yourself is never mistaken for a crash, and the watcher skips its decisions on any tick where a lifecycle operation (`!restart`, `!stop`, `!up`, ...) holds the lifecycle lock.
+
+*Limits.* At most 3 automatic recoveries per session per rolling hour (the attempts are stored with wall-clock times in `watch.json`, so a daemon restart does not reset them). The 4th crash is not recovered: the daemon posts one `giving up on a (crash loop...)` notice and sets the `attention` flag on the session (shown as `[attn]` in `!status`). A flagged session is skipped by the watcher, by bare `!up` and by the daemon's start-up `up`, so a restart-looping daemon cannot bypass the limit. The flag is cleared by explicitly starting the session (`!up a`, `!restart a`, `!clear a`, `!spawn`, bulk operations) or by `!resume a`. A failed recovery posts `auto-recover of a failed (2/3): <reason>`; a recovery that reports a timeout counts as a failure unless claude is in fact running. Paused sessions and flagged sessions are never recovered. Nothing is recovered while the daemon's Matrix sync is unhealthy (no sync for `30 + 2 x interval` seconds): no attempt is counted then, and notices queue up.
+
+*Circuit breaker.* If crashes needing recovery are seen in 3 different sessions within 10 minutes (an OOM kill, a bad update), recovery stops for all sessions, one `recovery paused: 3 sessions went down within 10 min (...); use !up` notice is posted, and it re-opens after 30 minutes, or as soon as every such session is up again (`!up`).
+
+*Busy alert.* A session that stays busy for longer than `busy_alert_minutes` triggers one `a busy for 47m00s (!tail a)` notice per turn; it re-arms when the session goes idle. Sessions in copy-mode never alert. The same busy start times feed the TURN column of `status`/`!status`.
+
+*`watch.json`* in the state dir is written only by the daemon (every tick, atomically): `updated`, `busy_since`, `attempts`, `notified_exit` (which exit events were already announced, so a restart does not repeat them) and `breaker_until`. The CLI only reads it (`status`, TURN column). The `attention` and `paused` flags live in `registry.json`.
 
 ### Spaces
 
@@ -320,7 +379,15 @@ The plugin server exits when its parent Claude Code session goes away, either wh
 
 ## Development
 
-Run tests from the plugin directory:
+The `bin/claude-matrix` launcher has a stdlib unit-test suite (no dependencies, no real tmux or state dir):
+
+```bash
+task test:py   # PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -t .
+```
+
+`dev/harness.sh` runs the launcher and daemon against an isolated tmux server, state dir and fake `claude` for end-to-end checks.
+
+Run the plugin tests from the plugin directory:
 
 ```bash
 cd plugins/matrix-channel

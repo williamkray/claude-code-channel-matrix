@@ -2,7 +2,7 @@ name: test
 
 on:
   push:
-    branches: [master]
+    branches: [master, main]
   pull_request:
 
 jobs:
@@ -21,3 +21,6 @@ jobs:
 
       - name: Run tests
         run: task test
+
+      - name: Run launcher tests
+        run: task test:py

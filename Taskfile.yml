@@ -33,3 +33,8 @@ tasks:
     dir: "{{.PLUGIN_DIR}}"
     cmds:
       - bun test --watch
+
+  test:py:
+    desc: Run the claude-matrix launcher unit tests
+    cmds:
+      - PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -t .

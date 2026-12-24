@@ -1,0 +1,16 @@
+[94m● [0mplaceholder transcript line
+
+  Running [1m2 [0mshell commands…
+  [2m[37m⎿  $ placeholder command[0m
+
+[91m* Propagating…[39m [2m[37m(27s · ↓ 3.1k tokens)[0m
+  [2m[37m⎿  Tip: Name sessions with /rename to find them in /resume[0m
+
+[37m────────────────────────────────────────────────────────────────────────────────
+[2m❯ [0m
+[37m────────────────────────────────────────────────────────────────────────────────
+  [2m[user@ ] (main) ▶[0m
+  [93m⏵⏵ auto mode on [2m[37m(shift+tab to cycle) · esc to interrupt · ↓ to manage[0m
+
+  [1m● main[0m
+  [2m[37m◯ general-purpose  Patching bin/claude-matrix comm… 6m 11s · ↓ 131.4k tokens[0m
