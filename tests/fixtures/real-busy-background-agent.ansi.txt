@@ -1,0 +1,24 @@
+[97m● [39m✻ Working… (27s · ↓ 3.1k tokens)
+  - Propagating… (12s)
+
+[2m[37m✻ Baked for 0s · done 11:06 PM[0m
+
+[37m[100m❯ [97mLaunch one background subagent (Agent tool, run_in_background true) whose [39m
+  [97monly job is to run [94msleep 40[97m in bash and report. Then immediately reply [39m
+  [97m"launched" and stop your turn.[39m
+
+[92m[49m●[2m[37m [0;1mAgent[0m(Run sleep 40 and report)
+  [2m[37m⎿  [0mBackgrounded agent [2m[37m(↓ to manage · ctrl+o to expand)[0m
+
+[97m● [39mlaunched
+
+[2m[37m✻ Waiting for [0;1m[37m1 [0;2m[37mbackground agent to finish[0m
+
+[37m────────────────────────────────────────────────────────────────────────────────
+[39m❯ 
+[37m────────────────────────────────────────────────────────────────────────────────
+  [2m[user@ ] (main) ▶[0m
+  [93m⏵⏵ auto mode on [2m[37m(shift+tab to cycle) · ↓ to manage[0m
+
+  [1m● main[0m
+  [2m[37m◯ general-purpose  Run sleep 40 and report             [0m [2m[37m23s · ↓ 15.4k tokens[0m

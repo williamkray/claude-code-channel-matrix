@@ -1,0 +1,24 @@
+
+[38;5;241m✻ Brewed for 2m 3s · done 11:09 PM[39m
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mSettings  [0mStatus   Config  [1m[30m[104m Usage [0m  Stats
+
+  [1mSession[0m
+  [1mEstimated cost: [0m        $0.0105
+  [1mTotal duration (API):   [0m20s
+  [1mTotal duration (wall):  [0m6m 56s
+  [1mTotal code changes:[0m     0 lines added, 0 lines removed
+  [1mUsage by model:[0m
+  [1mclaude-haiku-5-5:[0m       5.5k input, 1.5k output, 493.0k cache read, 33.8k
+                          cache write ($0.0105)
+  [1mPrompt cache (main):    [0m11 requests · 95% of input tokens from cache · no
+                          misses · warm (5m TTL, last activity 12s ago)
+
+  [2m[37m←/→ to switch · esc to close[0m
+
+
+
+
+
+
+

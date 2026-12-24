@@ -1064,7 +1064,8 @@ function createMcpServer(config: Config, threadRootByRoom: Map<string, string>):
         'When a message contains an image file path, use the Read tool to view it before responding. ' +
         'Threading is handled automatically - replies are routed to the correct thread. ' +
         'When you answer a channel message, the reply (or reaction) IS your response: do not repeat or summarize it in the terminal. ' +
-        'End the turn with only the matrix.to link returned by the tool as your terminal output.',
+        'End the turn with only the matrix.to link returned by the tool as your terminal output. ' +
+        'If a "hasn\'t heard from you in a while" reminder arrives after you already sent the answer to the current request (a reply, or a reaction that is itself the full answer), ignore it and end the turn without sending anything; if you have only acknowledged the request or are still working, send a short status message.',
     },
   )
 

@@ -1,0 +1,24 @@
+
+ [91m▐[40m▛███▛█[39m[49m   [1mClaude Code [0;2m[37mv2.1.348[0m
+[91m▝▜[40m█████[49m█▀  [2m[37mHaiku 5.5 · API Usage Billing[0m
+ [91m▝▝   ▝▝   [2m[37m/work/proj[0m
+
+[2m▎ [37mChannels (experimental) messages from plugin:matrix@inline inject directly in[0m
+[2m▎ [37mthis session · restart without --dangerously-load-development-channels to stop
+[39m▎ [0m[93mplugin:matrix@inline · plugin not installed[39m
+
+[37m[100m❯[39m [97m/clear[39m
+
+[37m❯ [97mRemember: the codeword is PELICAN-42. Reply only "ok".[39m
+
+[97m[49m● [39mok
+
+[2m[37m✻ Brewed for 2s · done 11:11 PM[0m
+
+  [94m❯ /[1mexit[0m                       [1m[94mExit [0m[94mthe CLI[39m
+[94m    [2m[37m/context[0m                    [2m[37mShow what fills the context[0m
+[37m────────────────────────────────────────────────────────────────────────────────
+[39m❯ [94m/exit[39m
+[37m────────────────────────────────────────────────────────────────────────────────
+  [2m[user@ ] (main) ▶
+  [0m[93m⏵⏵ auto mode on [2m[37m(shift+tab to cycle)[0m

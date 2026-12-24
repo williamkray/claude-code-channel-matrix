@@ -854,8 +854,9 @@ MAIN_ROW_RE = re.compile(r"^\s*[\u25cf\u25d7\u25d6\u25cb]?\s*main\s*$")
 TASK_STAT_RE = re.compile(r"\d+[smh]\b.*[\u2193\u2191]\s*[\d.]+k?\s*tokens")
 # A LIVE spinner line ("* Propagating\u2026 (27s \u00b7 \u2193 3.1k tokens)"): glyph, verb, ellipsis, parenthesised elapsed counter.
 # A finished turn's summary ("\u273b Baked for 23s") has neither the ellipsis nor the parenthesis, so it stays idle.
+# It sits at column 0 (a user prompt echoed in the transcript wraps with a 2-space indent: real V10 false positive).
 # The glyph is restricted to real spinner glyphs so transcript prose (\u25cf bullets, \u276f prompts, "- " lists) never matches.
-SPINNER_RE = re.compile(r"^\s*[\u00b7\u2722\u2733\u2736\u273b\u273d*]\s+\S[^\n]*\u2026\s*\(\d+[smh]\b")
+SPINNER_RE = re.compile(r"^ ?[\u00b7\u2722\u2733\u2736\u273b\u273d*]\s+\S[^\n]*\u2026\s*\(\d+[smh]\b")
 SPINNER_LOOKBACK = 25
 
 
@@ -1032,9 +1033,20 @@ def clear_exit_file(project) -> None:
             pass
 
 
+ROOM_HINT = "Reply in this project's Matrix room (its id is in $MATRIX_ROOM_IDS) with the reply tool."
+
+
+def with_room_hint(prompt):
+    """A spawn prompt is plain terminal input, not a channel message, so it carries no room_id tag."""
+    if not prompt or "MATRIX_ROOM_IDS" in prompt:
+        return prompt
+    return f"{prompt.rstrip()}\n\n{ROOM_HINT}"
+
+
 def launch_window(project: Path, session: str, extra, prompt, cont: bool):
     """Create the tmux window; returns (window_id, pane_id, label)."""
     script = os.path.realpath(__file__)
+    prompt = with_room_hint(prompt)
     # "--" ends option parsing: claude's --dangerously-load-development-channels takes a variadic list
     # and would otherwise swallow the prompt as a channel name.
     parts = [script, *(["--continue"] if cont else []), *extra] + (["--", prompt] if prompt else [])
@@ -1763,7 +1775,22 @@ def cmd_send(args: list) -> None:
             if cap is not None and not cap[0] and box_input(cap[1]):  # e.g. a slash menu only autocompleted
                 tmux("send-keys", "-t", pane_id, "C-u", check=False)
                 die("send: typed but not submitted (box not empty); cleared")
+            panel = None
+            if (cap is not None and not cap[0] and box_input(cap[1]) is None and classify_text(cap[1]) == "unknown"
+                    and any("esc to close" in l for l in pane_tail(ANSI_RE.sub("", cap[1]), 3))):
+                # /cost opens a modal panel (real TUI): no input box until it is closed, which would wedge the session
+                panel = [scrub(l) for l in pane_tail(cap[1], 12)]
+                tmux("send-keys", "-t", pane_id, "Escape", check=False)
+                for _ in range(4):  # the panel may close a beat late
+                    time.sleep(0.5)
+                    cap = capture_pane(pane_id)
+                    if cap is not None and not cap[0] and box_input(cap[1]) is not None:
+                        break
+                if cap is None or cap[0] or box_input(cap[1]) is None:
+                    die("send: sent, but the panel it opened did not close; press Esc in the session")
             print(f"{project.name}: sent ({len(text)} chars)  [{project}]")
+            if panel:
+                print("\n".join(panel))
             return
         tmux("send-keys", "-t", pane_id, "C-u", check=False)
         cap = capture_pane(pane_id)

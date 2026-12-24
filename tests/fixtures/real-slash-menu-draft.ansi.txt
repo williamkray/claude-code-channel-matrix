@@ -1,0 +1,24 @@
+
+ [91m▐[40m▛███▛█[39m[49m   [1mClaude Code [0;2m[37mv2.1.348[0m
+[91m▝▜[40m█████[49m█▀  [2m[37mHaiku 5.5 · API Usage Billing
+ [0m[91m▝▝   ▝▝   [2m[37m/work/proj[0m
+
+[2m▎ [37mChannels (experimental) messages from plugin:matrix@inline inject directly in[0m
+[2m▎ [37mthis session · restart without --dangerously-load-development-channels to stop
+[39m▎ [0m[93mplugin:matrix@inline · plugin not installed[39m
+
+
+
+
+
+
+
+  [94m❯ /[1mco[0m[94mpy[39m                       [1m[94mCo[0m[94mpy the last response to clipboard (/copy 2[39m
+                                [94mfor the one before)[39m
+[94m    [2m[37m/[0;1mco[0;2m[37mlor[0m                      [2m[37mSet the prompt bar [0;1mco[0;2m[37mlor for this session[0m
+[2m[37m    /[0;1mco[0;2m[37mnfig[0m                     [2m[37mOpen settings[0m
+[37m────────────────────────────────────────────────────────────────────────────────
+[39m❯ /co
+[37m────────────────────────────────────────────────────────────────────────────────
+[39m  [2m[37m[user@ ] (main) ▶
+[0m[37m  [93m⏵⏵ auto mode on[39m [2m[37m(shift+tab to cycle)[0m

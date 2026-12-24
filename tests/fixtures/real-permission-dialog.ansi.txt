@@ -1,0 +1,24 @@
+
+[97m● [39mThe background subagent reports [94mdone[39m: it ran [94msleep 40 [39mand finished. Nothing
+  else is pending.
+
+[92m● [39mAgent "Run sleep 40 and report" finished [2m[37m· 52s[0m
+
+[37m[100m❯ [97mUse the Bash tool to run: date > /tmp/cmtest/perm.txt[39m
+
+[49m  Writing current date to /tmp/cmtest/perm.txt
+  [2m[37m⎿  $ date > /tmp/cmtest/perm.txt[0m
+
+[94m────────────────────────────────────────────────────────────────────────────────
+ [1mBash command[0m
+ [2m[37mWrite current date to /tmp/cmtest/perm.txt[0m
+[37m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ [39mdate > /tmp/cmtest/perm.txt
+[37m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ [39mDo you want to proceed?
+ [94m❯ [2m[37m1. [0m[94mYes[39m
+[94m   [2m[37m2. [0mYes, and always allow access to [1m/tmp/cmtest [0mfrom this project
+   [2m[37m3. [0mYes, and switch to auto mode [2m[37m· auto mode handles these prompts for you[0m
+[2m[37m   4. [0mNo
+
+ [2m[37mtab to amend · esc to cancel[0m

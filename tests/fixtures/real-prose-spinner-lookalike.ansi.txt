@@ -1,0 +1,24 @@
+
+[2m[37m✻ Churned for 1s · done 11:05 PM[0m
+
+[92m● [39mBackground command "Sleep for 70 seconds in background" completed (exit code
+  0)
+
+[97m● [39mThe background [94msleep 70 [39mfinished with exit code 0.
+
+[2m[37m✻ Cogitated for 0s · done 11:06 PM[0m
+
+[37m[100m❯ [97mWithout using any tools, reply with exactly these two lines of plain text:[39m
+  [97m✻ Working… (27s · ↓ 3.1k tokens)[39m
+  [97m- Propagating… (12s)[39m
+
+[97m[49m● [39m✻ Working… (27s · ↓ 3.1k tokens)
+  - Propagating… (12s)
+
+[2m[37m✻ Baked for 0s · done 11:06 PM[0m
+
+[37m────────────────────────────────────────────────────────────────────────────────
+[39m❯ 
+[37m────────────────────────────────────────────────────────────────────────────────
+[39m  [2m[37m[user@ ] (main) ▶
+[0m[37m  [93m⏵⏵ auto mode on[39m [2m[37m(shift+tab to cycle)[0m

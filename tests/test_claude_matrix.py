@@ -391,6 +391,30 @@ class TestCmdSend(Base):
         self.assertNotIn("sent", out)
         self.assertEqual([c[-1] for c in self.tmux.sent()][-1], "C-u")
 
+    def test_cost_panel_is_closed_with_escape_and_shown(self):
+        panel = (FIXTURES / "real-cost-panel.ansi.txt").read_text()  # real /cost modal: no input box until Esc
+        self.caps = [(False, screen("")), (False, screen("/cost")), (False, panel), (False, screen(""))]
+        out, err, code = self.send("/cost")
+        self.assertIsNone(code, err)
+        self.assertEqual([c[-1] for c in self.tmux.sent()], ["/cost", "Enter", "Escape"])
+        self.assertIn("alpha: sent (5 chars)", out)
+        self.assertIn("Estimated cost:", out)
+
+    def test_cost_panel_that_will_not_close_is_reported(self):
+        panel = (FIXTURES / "real-cost-panel.ansi.txt").read_text()
+        self.caps = [(False, screen("")), (False, screen("/cost")), (False, panel), (False, panel)]
+        out, err, code = self.send("/cost")
+        self.assertEqual(code, 1)
+        self.assertIn("did not close", err)
+
+    def test_escape_not_sent_for_dialog_when_transcript_mentions_esc_to_close(self):
+        dlg = (FIXTURES / "real-permission-dialog.ansi.txt").read_text()
+        dlg = "talking about the panel: esc to close\n" + dlg  # prose far above the live area
+        self.assertEqual(cm.classify_text(dlg), "blocked")
+        self.caps = [(False, screen("")), (False, screen("/compact")), (False, dlg)]
+        out, err, code = self.send("/compact")
+        self.assertNotIn("Escape", [c[-1] for c in self.tmux.sent()])
+
     def test_waits_for_lock_up_to_two_seconds(self):
         seen = []
         self.patch(cm, "lifecycle_lock", lambda wait=None: seen.append(wait) or contextlib.nullcontext(False))
@@ -1934,7 +1958,7 @@ class TestLaunchCmd(Base):
         wid, pane, label = cm.launch_window(proj, "0", ["--model", "opus"], "do it", True)
         self.assertEqual((wid, pane), ("@7", "%7"))
         self.assertFalse(seen["stale_present_at_new_window"])  # removed in Python right before new-window
-        parts = [os.path.realpath(SCRIPT), "--continue", "--model", "opus", "--", "do it"]
+        parts = [os.path.realpath(SCRIPT), "--continue", "--model", "opus", "--", cm.with_room_hint("do it")]
         self.assertEqual(seen["cmd"], cm.launch_cmd(proj, parts, cm.exit_file(proj)))
         opts = [c for c in self.tmux.calls if c[0] == "set-option"]
         self.assertIn(("set-option", "-w", "-t", "@7", "@claude-matrix", "1"), opts)
@@ -1951,7 +1975,19 @@ class TestLaunchCmd(Base):
         cm.launch_window(proj, "0", [], None, False)
         cm.launch_window(proj, "0", ["--x"], None, True)
         cm.launch_window(proj, "0", ["--x"], "hello", False)
-        self.assertEqual(got, [[script], [script, "--continue", "--x"], [script, "--x", "--", "hello"]])
+        self.assertEqual(got, [[script], [script, "--continue", "--x"], [script, "--x", "--", cm.with_room_hint("hello")]])
+
+    def test_room_hint_appended_once(self):
+        out = cm.with_room_hint("hi there\n")
+        self.assertEqual(out, "hi there\n\n" + cm.ROOM_HINT)
+        self.assertIn("$MATRIX_ROOM_IDS", out)
+        self.assertEqual(cm.with_room_hint(out), out)  # idempotent
+        self.assertIsNone(cm.with_room_hint(None))
+        self.assertEqual(cm.with_room_hint(""), "")
+
+    def test_server_instructions_cover_silent_turn_reminder(self):
+        src = (Path(SCRIPT).parent.parent / "plugins/matrix-channel/server.ts").read_text(errors="replace")
+        self.assertIn("heard from you in a while", src)
 
 
 class TestWrapperLifecycleInterplay(Base):
@@ -3478,6 +3514,35 @@ class TestMxGuard(unittest.TestCase):
         self.assertEqual(todo, ["!mine:s"])
         self.assertEqual(sorted(refused), ["!real1:s", "!realctl:s"])
         self.assertEqual(m.cleanup_plan(harness, d / "missing")[1], [])  # no real state: nothing protected
+
+
+class TestRealV10Fixtures(unittest.TestCase):
+    """Scrubbed captures of REAL claude 2.1.348 at 80x24 (V10 smoke test)."""
+    C = staticmethod(cm.classify_text)
+
+    def fx(self, name):
+        return (FIXTURES / f"real-{name}.ansi.txt").read_text()
+
+    def test_classification_table(self):
+        for name, want in [("prose-spinner-lookalike", "idle"), ("slash-menu-draft", "draft"),
+                           ("exit-typed-menu-open", "draft"), ("permission-dialog", "blocked"),
+                           ("busy-background-agent", "busy"), ("cost-panel", "unknown")]:
+            self.assertEqual(self.C(self.fx(name)), want, name)
+
+    def test_prompt_echo_with_spinner_lookalike_is_not_busy(self):
+        # the user's own prompt echoed in the transcript wraps with an indent: "  ✻ Working… (27s · ..."
+        txt = self.fx("prose-spinner-lookalike")
+        self.assertRegex(txt, r"\n\s+\S*\u273b\S* Working\u2026 \(27s")
+        self.assertEqual(self.C(txt), "idle")
+
+    def test_graceful_exit_gate_holds_on_real_menu(self):
+        txt = self.fx("exit-typed-menu-open")  # /exit typed, slash menu open above the box
+        self.assertEqual(self.C(txt), "draft")
+        self.assertEqual(cm.box_input(txt), "/exit")
+        self.assertEqual(cm.box_input(self.fx("slash-menu-draft")), "/co")
+
+    def test_panel_has_no_box(self):
+        self.assertIsNone(cm.box_input(self.fx("cost-panel")))
 
 
 class TestSpinnerProse(unittest.TestCase):
