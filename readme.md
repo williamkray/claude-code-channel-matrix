@@ -1,3 +1,5 @@
+> **This project has moved.** Its home is now <https://git.mssj.me/wreck/claude-code-channel-matrix>. This GitHub repository is a mirror of that one; please go there for the latest code and releases.
+
 # claude-code-channel-matrix
 
 A [Claude Code channel plugin](https://code.claude.com/docs/en/channels-reference) that connects Claude to Matrix rooms. Messages from allowed Matrix users are forwarded to Claude, and Claude can reply and react directly in Matrix.
