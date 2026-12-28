@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, rmdirSync, realpathSync, openSync, fstatSync, closeSync, constants } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, rmdirSync, realpathSync, openSync, fstatSync, closeSync, readSync, constants } from 'node:fs'
 import { join, basename, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
@@ -952,11 +952,15 @@ export function requireRoomScope(config: Config): void {
  * anything that looks like a credential. Over-matching is deliberate (rename the file to send it).
  */
 export const DENIED_FILE_NAMES: RegExp[] = [
-  /\.(pem|key|p12|pfx|jks|keystore|ppk|kdbx)$/i,
-  /^id_(rsa|ed25519|ecdsa|dsa)/i,
+  /\.(pem|key|p12|pfx|jks|keystore|ppk|kdbx|p8|gpg|asc|tfstate)(\.|$)/i,
+  /id_(rsa|ed25519|ecdsa|dsa)/i,
   /^credentials/i,
   /secret/i,
   /token/i,
+  /passw/i,
+  /kubeconfig/i,
+  /service[-_.]?account/i,
+  /htpasswd/i,
 ]
 
 /**
@@ -981,16 +985,17 @@ export function loadOutgoingFile(
   if (!existsSync(cwd)) throw new Error(`Cannot send files outside the working directory: ${path}`)
   const realCwd = realpathSync.native(cwd).replace(/\/+$/, '') // '' for /
   const realHome = existsSync(home) ? realpathSync.native(home).replace(/\/+$/, '') : ''
-  if (realCwd === '' || realCwd === realHome) {
-    throw new Error('Cannot send files when the working directory is the home directory or /')
+  // Refuse $HOME, /, and any ancestor of $HOME (e.g. /home): from there the whole home tree is "inside" the cwd.
+  if (realCwd === '' || realCwd === realHome || (realHome && (realHome + sep).startsWith(realCwd + sep))) {
+    throw new Error('Cannot send files when the working directory is the home directory, one of its parents, or /')
   }
   const inside = (dir: string) => existsSync(dir) && real.startsWith(realpathSync.native(dir).replace(/\/+$/, '') + sep)
   if (!real.startsWith(realCwd + sep)) throw new Error(`Cannot send files outside the working directory: ${path}`)
-  const parts = real.toLowerCase().split(sep)
-  if (inside(stateDir) || parts.some((p) => p === '.git' || p.startsWith('.env'))) {
+  const relParts = real.slice(realCwd.length + 1).split(sep)
+  // Relative to the working directory, so a cwd that merely lives under e.g. ~/.envs/ still works.
+  if (inside(stateDir) || relParts.some((p) => p.toLowerCase() === '.git' || p.toLowerCase().startsWith('.env'))) {
     throw new Error(`Cannot send sensitive files (.git, .env, channel state): ${path}`)
   }
-  const relParts = real.slice(realCwd.length + 1).split(sep)
   if (relParts.some((p) => p.startsWith('.'))) {
     throw new Error(`Cannot send hidden files or files in hidden directories: ${path}`)
   }
@@ -1012,10 +1017,22 @@ export function loadOutgoingFile(
     if (stat.size > maxFileSize()) {
       throw new Error(`File too large (${formatSize(stat.size)}, max ${formatSize(maxFileSize())}): ${path}`)
     }
+    // Chunked read that enforces the cap on bytes actually read: the file may have grown since fstat.
+    const limit = maxFileSize()
+    const chunks: Buffer[] = []
+    let got = 0
+    for (;;) {
+      const chunk = Buffer.alloc(64 * 1024)
+      const n = readSync(fd, chunk, 0, chunk.length, null)
+      if (n === 0) break
+      got += n
+      if (got > limit) throw new Error(`File too large (grew while reading, max ${formatSize(limit)}): ${path}`)
+      chunks.push(chunk.subarray(0, n))
+    }
     return {
       name,
       mimeType: Bun.file(real).type.split(';')[0] || 'application/octet-stream',
-      data: new Uint8Array(readFileSync(fd)),
+      data: new Uint8Array(Buffer.concat(chunks, got)),
     }
   } finally {
     closeSync(fd)

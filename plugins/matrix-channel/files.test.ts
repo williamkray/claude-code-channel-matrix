@@ -71,7 +71,7 @@ describe('loadOutgoingFile', () => {
     // Also via a symlinked home.
     symlinkSync(cwd, join(root, 'homelink'))
     expect(() => loadOutgoingFile(join(cwd, 'notes.txt'), cwd, state, join(root, 'homelink'))).toThrow('home directory')
-    expect(() => loadOutgoingFile(join(cwd, 'notes.txt'), '/', state, root)).toThrow('home directory or /')
+    expect(() => loadOutgoingFile(join(cwd, 'notes.txt'), '/', state, root)).toThrow('or /')
   })
   test.each(['a.pem', 'A.KEY', 'x.p12', 'x.pfx', 'id_rsa', 'id_ed25519.pub', 'id_ecdsa', 'id_dsa', 'Credentials.txt', 'db.kdbx', 'my_secrets.txt', 'api-token.txt'])(
     'name pattern denies %s', (name) => {
@@ -79,6 +79,31 @@ describe('loadOutgoingFile', () => {
     })
   test.each(['notes.txt', 'report.pdf', 'keyboard.png', 'idea.md'])('name pattern allows %s', (name) => {
     expect(DENIED_FILE_NAMES.some((re) => re.test(name))).toBe(false)
+  })
+  test('refuses a working directory that is a parent of home', () => {
+    mkdirSync(join(root, 'h', 'me', 'docs'), { recursive: true })
+    writeFileSync(join(root, 'h', 'me', 'docs', 'pw.txt'), 'x')
+    expect(() => loadOutgoingFile(join(root, 'h', 'me', 'docs', 'pw.txt'), join(root, 'h'), state, join(root, 'h', 'me'))).toThrow('home directory')
+  })
+  test('a working directory under a dot-directory with .env in its path still works', () => {
+    mkdirSync(join(root, '.envs', 'proj'), { recursive: true })
+    writeFileSync(join(root, '.envs', 'proj', 'a.txt'), 'x')
+    expect(loadOutgoingFile(join(root, '.envs', 'proj', 'a.txt'), join(root, '.envs', 'proj'), state).name).toBe('a.txt')
+  })
+  test.each(['my_id_rsa', 'key.pem.txt', 'kubeconfig', 'terraform.tfstate', 'service-account.json', 'passwords.txt', 'a.p8', 'b.gpg', '.htpasswd'])(
+    'widened name pattern denies %s', (name) => {
+      expect(DENIED_FILE_NAMES.some((re) => re.test(name))).toBe(true)
+    })
+  test('enforces the size cap on the bytes actually read', () => {
+    const old = process.env.MATRIX_MAX_FILE_SIZE
+    process.env.MATRIX_MAX_FILE_SIZE = '1'
+    try {
+      writeFileSync(join(cwd, 'big.bin'), Buffer.alloc(2 * 1024 * 1024))
+      expect(() => loadOutgoingFile(join(cwd, 'big.bin'), cwd, state)).toThrow('too large')
+    } finally {
+      if (old === undefined) delete process.env.MATRIX_MAX_FILE_SIZE
+      else process.env.MATRIX_MAX_FILE_SIZE = old
+    }
   })
   test('refuses channel state even when it is inside the working directory', () => {
     writeFileSync(join(state, 'access.json'), '{}')
