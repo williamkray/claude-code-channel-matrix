@@ -1064,6 +1064,41 @@ describe('downloadMedia', () => {
     expect(result.content).toContain('exceeds size limit')
   })
 
+  describe('size limit message for files', () => {
+    const fileEvent: MediaEvent = { ...imageEvent, type: 'file', eventId: '$test-file-evt', body: 'a.bin', filename: 'a.bin', mimeType: 'application/octet-stream', size: 0 }
+    const saved = process.env.MATRIX_MAX_FILE_SIZE
+    beforeEach(() => { process.env.MATRIX_MAX_FILE_SIZE = '2048' }) // file limit 2KB, image limit 1KB
+    afterEach(() => {
+      if (saved === undefined) delete process.env.MATRIX_MAX_FILE_SIZE
+      else process.env.MATRIX_MAX_FILE_SIZE = saved
+    })
+
+    test('event metadata over the limit names the file limit', async () => {
+      global.fetch = async () => { throw new Error('fetch should not be called') }
+      const result = await downloadMedia(config, access, { ...fileEvent, size: 4096 })
+      expect(result.content).toContain('[File skipped: exceeds size limit of 2KB]')
+      expect(result.content).not.toContain('1KB')
+    })
+
+    test('Content-Length over the limit names the file limit', async () => {
+      global.fetch = async () => new Response(new Uint8Array(10), { headers: { 'Content-Length': '4096' } })
+      const result = await downloadMedia(config, access, fileEvent)
+      expect(result.content).toContain('[File skipped: exceeds size limit of 2KB]')
+    })
+
+    test('streamed body over the limit names the file limit', async () => {
+      global.fetch = async () => new Response(new Uint8Array(4096))
+      const result = await downloadMedia(config, access, fileEvent)
+      expect(result.content).toContain('[File skipped: exceeds size limit of 2KB]')
+    })
+
+    test('a file between the image limit and the file limit is accepted', async () => {
+      global.fetch = async () => new Response(new Uint8Array(1500))
+      const result = await downloadMedia(config, access, fileEvent)
+      expect(result.imagePath).toBeTruthy()
+    })
+  })
+
   test('aborts streaming download when body exceeds maxImageSize', async () => {
     const largeData = new Uint8Array(2048).fill(0xFF)
     global.fetch = async () => new Response(largeData, {

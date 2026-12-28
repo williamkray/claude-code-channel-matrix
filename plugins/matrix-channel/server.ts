@@ -766,7 +766,7 @@ export async function downloadMedia(
   // Early skip if event metadata already indicates oversized image
   if (event.size && event.size > maxSize) {
     return {
-      content: `[${label} skipped: exceeds size limit of ${formatSize(access.maxImageSize)}] ${displayName}`,
+      content: `[${label} skipped: exceeds size limit of ${formatSize(maxSize)}] ${displayName}`,
       imagePath: null,
     }
   }
@@ -790,7 +790,7 @@ export async function downloadMedia(
     const contentLength = Number(res.headers.get('Content-Length'))
     if (contentLength && contentLength > maxSize) {
       return {
-        content: `[${label} skipped: exceeds size limit of ${formatSize(access.maxImageSize)}] ${displayName}`,
+        content: `[${label} skipped: exceeds size limit of ${formatSize(maxSize)}] ${displayName}`,
         imagePath: null,
       }
     }
@@ -807,7 +807,7 @@ export async function downloadMedia(
       if (totalBytes > maxSize) {
         reader.cancel()
         return {
-          content: `[${label} skipped: exceeds size limit of ${formatSize(access.maxImageSize)}] ${displayName}`,
+          content: `[${label} skipped: exceeds size limit of ${formatSize(maxSize)}] ${displayName}`,
           imagePath: null,
         }
       }
