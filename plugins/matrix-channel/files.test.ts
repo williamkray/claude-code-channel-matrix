@@ -144,7 +144,7 @@ test('real server process: receive, history, download and send', async () => {
     const reply = await call('reply', { room_id: '!r:x', text: 'here', files: ['report.txt'] })
     expect(reply.isError).toBe(false)
     expect(uploads).toEqual([{ type: 'text/plain', body: 'hello report' }])
-    expect(sent.map((c) => c.msgtype)).toEqual(['m.text', 'm.file'])
+    expect(sent.map((c) => c.msgtype)).toEqual(['m.notice', 'm.file'])
     expect(sent[1]).toMatchObject({ filename: 'report.txt', url: 'mxc://x/up' })
 
     // A bad path is refused before the text goes out.

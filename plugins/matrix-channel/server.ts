@@ -609,13 +609,18 @@ export function parseSyncInvites(data: any): SyncInvite[] {
   return invites
 }
 
-/** m.text, not m.notice: the default Matrix push rules never notify for notices. */
+/**
+ * m.notice by default: the control daemon treats m.text as commands, so session replies must not be m.text.
+ * MATRIX_NOTIFY_REPLIES=true|1 switches to m.text, because the default Matrix push rules never notify for notices.
+ * Read on use, so a value in .env counts.
+ */
 export function buildMessageBody(
   text: string,
   html: string | undefined,
   threadRootId?: string,
 ): Record<string, any> {
-  const body: Record<string, any> = { msgtype: 'm.text', body: text }
+  const notify = ['true', '1'].includes(process.env.MATRIX_NOTIFY_REPLIES?.trim().toLowerCase() ?? '')
+  const body: Record<string, any> = { msgtype: notify ? 'm.text' : 'm.notice', body: text }
   const formatted = html ?? markdownToHtml(text)
   if (formatted) {
     body.format = 'org.matrix.custom.html'

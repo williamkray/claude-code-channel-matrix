@@ -610,19 +610,40 @@ describe('parseSyncInvites', () => {
 })
 
 describe('buildMessageBody', () => {
-  test('builds plain text m.text body', () => {
+  const saved = process.env.MATRIX_NOTIFY_REPLIES
+  afterEach(() => {
+    if (saved === undefined) delete process.env.MATRIX_NOTIFY_REPLIES
+    else process.env.MATRIX_NOTIFY_REPLIES = saved
+  })
+
+  test('builds plain text m.notice body by default', () => {
+    delete process.env.MATRIX_NOTIFY_REPLIES
     const body = buildMessageBody('hello', undefined)
-    expect(body.msgtype).toBe('m.text')
+    expect(body.msgtype).toBe('m.notice')
     expect(body.body).toBe('hello')
     expect(body.format).toBeUndefined()
   })
 
-  test('builds HTML m.text body', () => {
+  test('builds HTML m.notice body by default', () => {
+    delete process.env.MATRIX_NOTIFY_REPLIES
     const body = buildMessageBody('hello', '<b>hello</b>')
-    expect(body.msgtype).toBe('m.text')
+    expect(body.msgtype).toBe('m.notice')
     expect(body.body).toBe('hello')
     expect(body.format).toBe('org.matrix.custom.html')
     expect(body.formatted_body).toBe('<b>hello</b>')
+  })
+
+  test.each(['true', '1', 'TRUE'])('MATRIX_NOTIFY_REPLIES=%s builds m.text bodies', (value) => {
+    process.env.MATRIX_NOTIFY_REPLIES = value
+    expect(buildMessageBody('hello', undefined).msgtype).toBe('m.text')
+    const html = buildMessageBody('hello', '<b>hello</b>')
+    expect(html.msgtype).toBe('m.text')
+    expect(html.formatted_body).toBe('<b>hello</b>')
+  })
+
+  test.each(['false', '0', ''])('MATRIX_NOTIFY_REPLIES=%p keeps m.notice', (value) => {
+    process.env.MATRIX_NOTIFY_REPLIES = value
+    expect(buildMessageBody('hello', undefined).msgtype).toBe('m.notice')
   })
 })
 

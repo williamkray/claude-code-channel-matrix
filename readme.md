@@ -383,6 +383,7 @@ Or in `access.json`:
 - **Sending:** `reply` takes up to 10 `files`. They must be inside the session's working directory (symlinks are resolved), and `.git`, `.env*` and the channel's own state are always refused. All paths are checked before anything is sent.
 - **History:** `fetch_messages` returns up to 50 messages at a time, with a token for older ones. In thread mode it reads this session's thread only. Messages from anyone not on the allowlist are left out.
 - **Scope:** when `MATRIX_ROOM_IDS` or thread mode is set, files and history work only in those rooms.
+- **Notifications:** replies are sent as `m.notice`, which the default Matrix push rules never notify for. Set `MATRIX_NOTIFY_REPLIES=true` (or `1`) to send them as `m.text` instead, so your phone buzzes. The trade-off: the control daemon runs `m.text` messages as commands, so `m.text` replies can be parsed as commands and can start bot loops. Do not enable it in a room the control daemon watches (the control room or any room it serves); use it only for rooms where a session is the sole bot.
 - **Size limit:** 50MB each way. Change it with `MATRIX_MAX_FILE_SIZE` (bytes). Images received keep their own [limit](#image-size-limit). Your homeserver may have a lower upload limit.
 
 ## macOS
