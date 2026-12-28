@@ -1387,7 +1387,10 @@ function createMcpServer(config: Config, access: Access, threadRootByRoom: Map<s
 
     switch (req.params.name) {
       case 'reply': {
-        const files: string[] = args.files ?? []
+        const files = args.files ?? []
+        if (!Array.isArray(files) || files.some((f) => typeof f !== 'string' || !f.trim())) {
+          return { content: [{ type: 'text', text: 'files must be an array of non-empty path strings' }], isError: true }
+        }
         if (!args.room_id || (!args.text && !files.length)) {
           return { content: [{ type: 'text', text: 'Missing required arguments: room_id and text (or files)' }], isError: true }
         }

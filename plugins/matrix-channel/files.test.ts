@@ -242,6 +242,38 @@ async function withServer(
   }
 }
 
+describe('reply files validation', () => {
+  test.each([
+    ['a string', 'report.txt'],
+    ['an object', { a: 1 }],
+    ['a number', 5],
+    ['a non-string entry', ['report.txt', 3]],
+    ['an empty string', ['']],
+    ['a blank string', ['  ']],
+    ['null entry', [null]],
+  ])('%s is an error result, not a crash', async (_, files) => {
+    await withServer({ MATRIX_ROOM_IDS: '!r:x' }, async (call, sent) => {
+      const r = await call('reply', { room_id: '!r:x', text: 'hi', files })
+      expect(r.isError).toBe(true)
+      expect(r.text).toContain('files must be an array of non-empty path strings')
+      expect(sent).toHaveLength(0)
+    })
+  }, 20_000)
+  test('more than 10 files is refused before anything is sent', async () => {
+    await withServer({ MATRIX_ROOM_IDS: '!r:x' }, async (call, sent) => {
+      await expect(call('reply', { room_id: '!r:x', text: 'hi', files: Array(11).fill('notes.txt') })).rejects.toThrow('Too many files')
+      expect(sent).toHaveLength(0)
+    })
+  }, 20_000)
+  test('an empty array and a missing files argument are plain text replies', async () => {
+    await withServer({ MATRIX_ROOM_IDS: '!r:x' }, async (call, sent) => {
+      expect((await call('reply', { room_id: '!r:x', text: 'a', files: [] })).isError).toBe(false)
+      expect((await call('reply', { room_id: '!r:x', text: 'b' })).isError).toBe(false)
+      expect(sent.map((c) => c.body)).toEqual(['a', 'b'])
+    })
+  }, 20_000)
+})
+
 describe('without MATRIX_ROOM_IDS', () => {
   test('history and file sending are refused, text replies still work', async () => {
     await withServer({}, async (call, sent) => {
