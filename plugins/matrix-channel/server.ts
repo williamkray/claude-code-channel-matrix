@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, rmdirSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, rmdirSync, realpathSync, openSync, fstatSync, closeSync, constants } from 'node:fs'
 import { join, basename, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
@@ -932,31 +932,77 @@ export function assertRoomInScope(config: Config, roomId: string): void {
 }
 
 /**
- * Read a file Claude wants to send. A chat message can talk Claude into sending things, so this only allows
- * regular files inside the working directory (symlinks resolved) and never .git, .env* or the channel's state.
+ * Basenames never sent, matched case-insensitively: private keys, keystores, password databases and
+ * anything that looks like a credential. Over-matching is deliberate (rename the file to send it).
  */
-export function loadOutgoingFile(path: string, cwd = process.cwd(), stateDir = CHANNELS_DIR): OutgoingFile {
+export const DENIED_FILE_NAMES: RegExp[] = [
+  /\.(pem|key|p12|pfx|jks|keystore|ppk|kdbx)$/i,
+  /^id_(rsa|ed25519|ecdsa|dsa)/i,
+  /^credentials/i,
+  /secret/i,
+  /token/i,
+]
+
+/**
+ * Read a file Claude wants to send. A chat message can talk Claude into sending things, so this only allows
+ * regular files inside the working directory (symlinks resolved) and refuses: a working directory that is
+ * $HOME or /, any hidden file or directory (.git, .env*, .ssh, .aws, ...), likely credentials (DENIED_FILE_NAMES),
+ * hardlinks (a link to a file outside the directory looks local), and the channel's own state.
+ * The file is opened once and every check and the read use that handle, so it cannot change in between.
+ */
+export function loadOutgoingFile(
+  path: string,
+  cwd = process.cwd(),
+  stateDir = CHANNELS_DIR,
+  home = homedir(),
+): OutgoingFile {
   let real: string
   try {
     real = realpathSync.native(path)
   } catch {
     throw new Error(`File not found: ${path}`)
   }
+  if (!existsSync(cwd)) throw new Error(`Cannot send files outside the working directory: ${path}`)
+  const realCwd = realpathSync.native(cwd).replace(/\/+$/, '') // '' for /
+  const realHome = existsSync(home) ? realpathSync.native(home).replace(/\/+$/, '') : ''
+  if (realCwd === '' || realCwd === realHome) {
+    throw new Error('Cannot send files when the working directory is the home directory or /')
+  }
   const inside = (dir: string) => existsSync(dir) && real.startsWith(realpathSync.native(dir).replace(/\/+$/, '') + sep)
-  if (!inside(cwd)) throw new Error(`Cannot send files outside the working directory: ${path}`)
+  if (!real.startsWith(realCwd + sep)) throw new Error(`Cannot send files outside the working directory: ${path}`)
   const parts = real.toLowerCase().split(sep)
   if (inside(stateDir) || parts.some((p) => p === '.git' || p.startsWith('.env'))) {
     throw new Error(`Cannot send sensitive files (.git, .env, channel state): ${path}`)
   }
-  const stat = statSync(real)
-  if (!stat.isFile()) throw new Error(`Not a regular file: ${path}`)
-  if (stat.size > maxFileSize()) {
-    throw new Error(`File too large (${formatSize(stat.size)}, max ${formatSize(maxFileSize())}): ${path}`)
+  const relParts = real.slice(realCwd.length + 1).split(sep)
+  if (relParts.some((p) => p.startsWith('.'))) {
+    throw new Error(`Cannot send hidden files or files in hidden directories: ${path}`)
   }
-  return {
-    name: basename(real),
-    mimeType: Bun.file(real).type.split(';')[0] || 'application/octet-stream',
-    data: new Uint8Array(readFileSync(real)),
+  const name = basename(real)
+  if (DENIED_FILE_NAMES.some((re) => re.test(name))) {
+    throw new Error(`Cannot send files that look like keys, tokens or credentials: ${path}`)
+  }
+  let fd: number
+  try {
+    // O_NONBLOCK so a FIFO can't hang the open; it is then refused as not a regular file.
+    fd = openSync(real, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0))
+  } catch {
+    throw new Error(`Cannot open file: ${path}`)
+  }
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) throw new Error(`Not a regular file: ${path}`)
+    if (stat.nlink > 1) throw new Error(`Cannot send hardlinked files (${stat.nlink} links): ${path}`)
+    if (stat.size > maxFileSize()) {
+      throw new Error(`File too large (${formatSize(stat.size)}, max ${formatSize(maxFileSize())}): ${path}`)
+    }
+    return {
+      name,
+      mimeType: Bun.file(real).type.split(';')[0] || 'application/octet-stream',
+      data: new Uint8Array(readFileSync(fd)),
+    }
+  } finally {
+    closeSync(fd)
   }
 }
 

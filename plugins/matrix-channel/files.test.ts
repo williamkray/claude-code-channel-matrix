@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { buildFileBody, formatHistoryEvent, loadOutgoingFile, parseTimelineEvents } from './server'
+import { buildFileBody, DENIED_FILE_NAMES, formatHistoryEvent, loadOutgoingFile, parseTimelineEvents } from './server'
 import { eventToFrame, frameToEvent } from './mux'
 
 let root: string, cwd: string, state: string
@@ -19,6 +19,19 @@ beforeAll(() => {
   writeFileSync(join(cwd, '.git', 'config'), 'x')
   writeFileSync(join(root, 'outside.txt'), 'outside')
   symlinkSync(join(root, 'outside.txt'), join(cwd, 'link.txt'))
+  mkdirSync(join(cwd, '.ssh'))
+  mkdirSync(join(cwd, '.config'))
+  mkdirSync(join(cwd, 'build'))
+  writeFileSync(join(cwd, '.hidden'), 'x')
+  writeFileSync(join(cwd, '.npmrc'), 'x')
+  writeFileSync(join(cwd, '.ssh', 'id_rsa'), 'x')
+  writeFileSync(join(cwd, '.config', 'app.txt'), 'x')
+  writeFileSync(join(cwd, 'credentials.json'), 'x')
+  writeFileSync(join(cwd, 'server.key'), 'x')
+  writeFileSync(join(cwd, 'notes.txt'), 'notes')
+  writeFileSync(join(cwd, 'build', 'out.png'), 'png')
+  writeFileSync(join(root, 'linked-source.txt'), 'shared inode')
+  linkSync(join(root, 'linked-source.txt'), join(cwd, 'hardlink.txt'))
 })
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
@@ -38,6 +51,34 @@ describe('loadOutgoingFile', () => {
     ['directory', '.', 'outside the working directory'],
   ])('refuses %s', (_, path, message) => {
     expect(() => loadOutgoingFile(join(cwd, path), cwd, state)).toThrow(message)
+  })
+  test.each(['notes.txt', 'build/out.png'])('still sends ordinary file %s', (path) => {
+    expect(loadOutgoingFile(join(cwd, path), cwd, state).name).toBe(path.split('/').pop()!)
+  })
+  test.each([
+    ['dotfile', '.hidden', 'hidden'],
+    ['dot-directory', '.config/app.txt', 'hidden'],
+    ['.ssh/id_rsa', '.ssh/id_rsa', 'hidden'],
+    ['.npmrc', '.npmrc', 'hidden'],
+    ['credentials.json', 'credentials.json', 'keys, tokens or credentials'],
+    ['server.key', 'server.key', 'keys, tokens or credentials'],
+    ['hardlink to a file outside', 'hardlink.txt', 'hardlinked'],
+  ])('refuses %s', (_, path, message) => {
+    expect(() => loadOutgoingFile(join(cwd, path), cwd, state)).toThrow(message)
+  })
+  test('refuses when the working directory is the home directory', () => {
+    expect(() => loadOutgoingFile(join(cwd, 'notes.txt'), cwd, state, cwd)).toThrow('home directory')
+    // Also via a symlinked home.
+    symlinkSync(cwd, join(root, 'homelink'))
+    expect(() => loadOutgoingFile(join(cwd, 'notes.txt'), cwd, state, join(root, 'homelink'))).toThrow('home directory')
+    expect(() => loadOutgoingFile(join(cwd, 'notes.txt'), '/', state, root)).toThrow('home directory or /')
+  })
+  test.each(['a.pem', 'A.KEY', 'x.p12', 'x.pfx', 'id_rsa', 'id_ed25519.pub', 'id_ecdsa', 'id_dsa', 'Credentials.txt', 'db.kdbx', 'my_secrets.txt', 'api-token.txt'])(
+    'name pattern denies %s', (name) => {
+      expect(DENIED_FILE_NAMES.some((re) => re.test(name))).toBe(true)
+    })
+  test.each(['notes.txt', 'report.pdf', 'keyboard.png', 'idea.md'])('name pattern allows %s', (name) => {
+    expect(DENIED_FILE_NAMES.some((re) => re.test(name))).toBe(false)
   })
   test('refuses channel state even when it is inside the working directory', () => {
     writeFileSync(join(state, 'access.json'), '{}')
