@@ -202,6 +202,31 @@ MATRIX_SPACE_ID=!yourspace:example.com
 
 New rooms are created with an `m.space.parent` event pointing at the space. On every launch, the project's room is also added to the space (`m.space.child`) if it isn't there already, so existing rooms get adopted too. The bot must be a member of the space with power to send `m.space.child`. The simplest way to get that is to have the bot create the space with your user in `additional_creators`. If linking fails, the launcher prints a warning and starts anyway.
 
+### Avatars
+
+Ready-made images you can reuse for your own bot and space. They are plain `mxc://` URIs on the author's homeserver, so any homeserver can fetch them over federation (the media repo requires an authenticated client or a federating server; they are not hotlinkable from a browser).
+
+| What | `mxc://` URI |
+|---|---|
+| Bot avatar | `mxc://mssj.me/eb6efd9b282b102a83a582be27ae7e383dc3d10d2132935233236893696` |
+| Space avatar (512×512 WebP) | `mxc://mssj.me/cbf84f32ef78c802e447e1185c75422e3c08b61a2132936418299740160` |
+
+Apply them with the bot's access token (the bot's user id and space id come from your `.env`):
+
+```bash
+# Bot profile picture
+curl -X PUT -H "Authorization: Bearer $MATRIX_ACCESS_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"avatar_url":"mxc://mssj.me/eb6efd9b282b102a83a582be27ae7e383dc3d10d2132935233236893696"}' \
+  "$MATRIX_HOMESERVER_URL/_matrix/client/v3/profile/$(python3 -c 'import urllib.parse,os;print(urllib.parse.quote(os.environ["MATRIX_BOT_USER_ID"],safe=""))')/avatar_url"
+
+# Space picture (the bot needs power to send m.room.avatar)
+curl -X PUT -H "Authorization: Bearer $MATRIX_ACCESS_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"url":"mxc://mssj.me/cbf84f32ef78c802e447e1185c75422e3c08b61a2132936418299740160","info":{"mimetype":"image/webp","w":512,"h":512}}' \
+  "$MATRIX_HOMESERVER_URL/_matrix/client/v3/rooms/$(python3 -c 'import urllib.parse,os;print(urllib.parse.quote(os.environ["MATRIX_SPACE_ID"],safe=""))')/state/m.room.avatar"
+```
+
+If the author's server is ever unreachable the URIs stop resolving; download the images and upload them to your own server for anything long-lived.
+
 ## Configuration
 
 Run the configure slash command inside Claude Code:
