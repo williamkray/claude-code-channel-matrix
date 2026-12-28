@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -23,9 +24,13 @@ export function registerSession(channelsDir: string, claudePid: number, serverPi
   }
 }
 
-/** Parent pid from /proc/<pid>/stat, or null on any error. */
+/** Parent pid from /proc/<pid>/stat (from `ps` on macOS, which has no /proc), or null on any error. */
 export function parentPid(pid: number, procRoot = '/proc'): number | null {
   try {
+    if (process.platform === 'darwin' && procRoot === '/proc') {
+      const out = execFileSync('/bin/ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' })
+      return parseInt(out, 10) || null
+    }
     const stat = readFileSync(join(procRoot, String(pid), 'stat'), 'utf8')
     const rest = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)
     const ppid = parseInt(rest[1] ?? '', 10)
