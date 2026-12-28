@@ -196,3 +196,61 @@ test('real server process: receive, history, download and send', async () => {
     hs.stop(true)
   }
 }, 20_000)
+
+/** Runs the real server against a stub homeserver and hands the test a tool-call helper. */
+async function withServer(
+  env: Record<string, string>,
+  fn: (call: (name: string, args: any) => Promise<{ text: string; isError: boolean }>, sent: any[]) => Promise<void>,
+) {
+  const sent: any[] = []
+  const hs = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    async fetch(req) {
+      const p = decodeURIComponent(new URL(req.url).pathname)
+      if (p.endsWith('/sync')) { await Bun.sleep(100); return Response.json({ next_batch: 's' }) }
+      if (p.endsWith('/media/v3/upload')) return Response.json({ content_uri: 'mxc://x/up' })
+      if (p.includes('/send/m.room.message/')) {
+        sent.push(await req.json())
+        return Response.json({ event_id: `$sent${sent.length}` })
+      }
+      if (p.includes('/account_data/')) return new Response('{}', { status: 404 })
+      return Response.json({ chunk: [] })
+    },
+  })
+  const client = new Client({ name: 'test', version: '1' })
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath,
+      args: [join(import.meta.dir, 'server.ts')],
+      cwd,
+      stderr: 'ignore',
+      env: {
+        PATH: process.env.PATH!, HOME: root, MATRIX_CHANNELS_DIR: state,
+        MATRIX_HOMESERVER_URL: `http://127.0.0.1:${hs.port}`, MATRIX_ACCESS_TOKEN: 't', MATRIX_BOT_USER_ID: '@bot:x',
+        ...env,
+      },
+    }))
+    const call = async (name: string, args: any) => {
+      const r: any = await client.callTool({ name, arguments: args })
+      return { text: r.content[0].text as string, isError: !!r.isError }
+    }
+    await fn(call, sent)
+  } finally {
+    await client.close()
+    hs.stop(true)
+  }
+}
+
+describe('without MATRIX_ROOM_IDS', () => {
+  test('history and file sending are refused, text replies still work', async () => {
+    await withServer({}, async (call, sent) => {
+      await expect(call('fetch_messages', { room_id: '!r:x' })).rejects.toThrow('requires MATRIX_ROOM_IDS')
+      await expect(call('reply', { room_id: '!r:x', text: 'hi', files: ['report.txt'] })).rejects.toThrow('requires MATRIX_ROOM_IDS')
+      expect(sent).toHaveLength(0)
+      const ok = await call('reply', { room_id: '!r:x', text: 'hi' })
+      expect(ok.isError).toBe(false)
+      expect(sent.map((c) => c.body)).toEqual(['hi'])
+    })
+  }, 20_000)
+})

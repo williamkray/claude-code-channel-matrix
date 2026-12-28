@@ -931,6 +931,15 @@ export function assertRoomInScope(config: Config, roomId: string): void {
   }
 }
 
+/** History and file sending need a room allowlist: without one the session could read or send to any joined room. */
+export function requireRoomScope(config: Config): void {
+  if (!config.roomIds) {
+    throw new Error(
+      'This requires MATRIX_ROOM_IDS (set it, or run via claude-matrix) to limit which rooms this session may read or send files to',
+    )
+  }
+}
+
 /**
  * Basenames never sent, matched case-insensitively: private keys, keystores, password databases and
  * anything that looks like a credential. Over-matching is deliberate (rename the file to send it).
@@ -1069,6 +1078,7 @@ export async function fetchHistory(
   roomId: string,
   opts: { limit?: number; before?: string; threadRootId?: string } = {},
 ): Promise<string> {
+  requireRoomScope(config)
   assertRoomInScope(config, roomId)
   const limit = Math.min(50, Math.max(1, Math.floor(Number(opts.limit) || 20)))
   const params = new URLSearchParams({ dir: 'b', limit: String(limit) })
@@ -1378,7 +1388,10 @@ function createMcpServer(config: Config, access: Access, threadRootByRoom: Map<s
         const sent: string[] = []
         try {
           // Check every file before sending anything, so a bad path can't leave a half-sent reply.
-          if (files.length) assertRoomInScope(config, args.room_id)
+          if (files.length) {
+            requireRoomScope(config)
+            assertRoomInScope(config, args.room_id)
+          }
           if (files.length > MAX_FILES_PER_REPLY) throw new Error(`Too many files (max ${MAX_FILES_PER_REPLY})`)
           const uploads = files.map((path) => loadOutgoingFile(path))
           if (args.text) sent.push(await matrixReply(config, args.room_id, args.text, args.html, threadRootId))
