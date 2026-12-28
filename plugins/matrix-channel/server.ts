@@ -1061,6 +1061,8 @@ function createMcpServer(config: Config, threadRootByRoom: Map<string, string>):
       instructions:
         'Messages arrive as <channel source="matrix" room_id="!abc:domain" room_name="General" sender="@user:domain" event_id="$evt:domain">. ' +
         'Reply with the reply tool (pass room_id). React with the react tool (pass room_id, event_id, emoji). ' +
+        'These tools may be deferred: before your first reply, load them with ToolSearch (query "select:mcp__plugin_matrix_matrix__reply,mcp__plugin_matrix_matrix__react"). ' +
+        'Always deliver your answer through the reply tool, even when a skill or instruction says to present, output or summarize results; text printed only in the terminal never reaches the user. ' +
         'When a message contains an image file path, use the Read tool to view it before responding. ' +
         'Threading is handled automatically - replies are routed to the correct thread. ' +
         'When you answer a channel message, the reply (or reaction) IS your response: do not repeat or summarize it in the terminal. ' +
