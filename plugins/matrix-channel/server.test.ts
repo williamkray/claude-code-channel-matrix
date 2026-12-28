@@ -1134,6 +1134,16 @@ describe('scheduleImageCleanup', () => {
     expect(trackedImages.has(testFile)).toBe(false)
   })
 
+  test('scheduling the same path again replaces the earlier timer', async () => {
+    trackedImages.add(testFile)
+    scheduleImageCleanup(testFile, 50) // from the first download
+    scheduleImageCleanup(testFile, 300) // from the re-download
+    await new Promise((r) => setTimeout(r, 150))
+    expect(existsSync(testFile)).toBe(true) // the first timer must not delete the fresh copy
+    await new Promise((r) => setTimeout(r, 300))
+    expect(existsSync(testFile)).toBe(false)
+  })
+
   test('does not throw when file is already gone', async () => {
     rmSync(testFile)
     trackedImages.add(testFile)

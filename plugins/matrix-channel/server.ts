@@ -681,8 +681,13 @@ const FILE_CLEANUP_DELAY_MS = 60 * 60 * 1000 // 1 hour: files are often worked o
 /** Tracks all image files written during this session for exit cleanup. */
 export const trackedImages = new Set<string>()
 
+const cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+/** Scheduling a path again (a re-download to the same path) replaces the earlier timer, so it can't delete the fresh copy. */
 export function scheduleImageCleanup(filePath: string, delayMs = IMAGE_CLEANUP_DELAY_MS): void {
-  setTimeout(() => {
+  clearTimeout(cleanupTimers.get(filePath))
+  const timer = setTimeout(() => {
+    cleanupTimers.delete(filePath)
     try {
       unlinkSync(filePath)
       trackedImages.delete(filePath)
@@ -690,7 +695,9 @@ export function scheduleImageCleanup(filePath: string, delayMs = IMAGE_CLEANUP_D
     } catch {
       trackedImages.delete(filePath)
     }
-  }, delayMs).unref()
+  }, delayMs)
+  timer.unref()
+  cleanupTimers.set(filePath, timer)
 }
 
 export function cleanupAllImages(): void {
