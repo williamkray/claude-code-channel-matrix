@@ -7,6 +7,8 @@ description: Manage the Matrix channel sender allowlist. Use when the user wants
 
 Manage which Matrix users can send messages to Claude through this channel.
 
+The state directory is `$MATRIX_CHANNELS_DIR` if that is set, otherwise `~/.claude/channels/matrix`. Check the variable first, and use that directory wherever `~/.claude/channels/matrix` appears below.
+
 ## Usage
 
 Parse the subcommand and arguments from "$ARGUMENTS":
@@ -46,5 +48,6 @@ The allowlist is stored at `~/.claude/channels/matrix/access.json` with this for
 ### Tools
 Use `jq` to read and modify the JSON file. Example for adding a user:
 ```bash
-jq --arg user "<user_id>" '.allowedUsers += [$user] | .allowedUsers |= unique' ~/.claude/channels/matrix/access.json > /tmp/access.json && mv /tmp/access.json ~/.claude/channels/matrix/access.json
+DIR="${MATRIX_CHANNELS_DIR:-$HOME/.claude/channels/matrix}"
+jq --arg user "<user_id>" '.allowedUsers += [$user] | .allowedUsers |= unique' "$DIR/access.json" > "$DIR/access.json.tmp" && mv "$DIR/access.json.tmp" "$DIR/access.json"
 ```

@@ -1,7 +1,7 @@
 import { describe, expect, test, beforeEach, afterEach } from 'bun:test'
 import { loadConfig, loadAccess, DEFAULT_MAX_IMAGE_SIZE, type Config, type Access } from './server'
-import { shouldForwardEvent, shouldAutoJoin, type SyncEvent, type SyncInvite, type TextEvent, type ImageEvent } from './server'
-import { downloadImage, scheduleImageCleanup, cleanupAllImages, trackedImages } from './server'
+import { shouldForwardEvent, shouldAutoJoin, type SyncEvent, type SyncInvite, type TextEvent, type MediaEvent } from './server'
+import { downloadMedia, scheduleImageCleanup, cleanupAllImages, trackedImages } from './server'
 import { loadThreadRoots, saveThreadRoot } from './server'
 import {
   parseSyncReactions,
@@ -432,7 +432,7 @@ describe('parseSyncEvents', () => {
     expect(events[0].type).toBe('text')
   })
 
-  test('produces ImageEvent for m.image messages', () => {
+  test('produces MediaEvent for m.image messages', () => {
     const syncResponse = {
       rooms: {
         join: {
@@ -460,7 +460,7 @@ describe('parseSyncEvents', () => {
     const events = parseSyncEvents(syncResponse)
     expect(events).toHaveLength(1)
     expect(events[0].type).toBe('image')
-    const img = events[0] as ImageEvent
+    const img = events[0] as MediaEvent
     expect(img.mxcUrl).toBe('mxc://example.com/abc123')
     expect(img.mimeType).toBe('image/jpeg')
     expect(img.size).toBe(12345)
@@ -546,13 +546,13 @@ describe('parseSyncEvents', () => {
 
     const events = parseSyncEvents(syncResponse)
     expect(events).toHaveLength(1)
-    const img = events[0] as ImageEvent
+    const img = events[0] as MediaEvent
     expect(img.mimeType).toBe('application/octet-stream')
     expect(img.size).toBeNull()
     expect(img.filename).toBeNull()
   })
 
-  test('skips unknown msgtypes like m.video', () => {
+  test('skips unknown msgtypes like m.location', () => {
     const syncResponse = {
       rooms: {
         join: {
@@ -562,7 +562,7 @@ describe('parseSyncEvents', () => {
                 type: 'm.room.message',
                 sender: '@a:x',
                 event_id: '$1',
-                content: { msgtype: 'm.video', body: 'video.mp4', url: 'mxc://x/y' },
+                content: { msgtype: 'm.location', body: 'here', geo_uri: 'geo:0,0' },
               }],
             },
             state: { events: [] },
@@ -610,16 +610,16 @@ describe('parseSyncInvites', () => {
 })
 
 describe('buildMessageBody', () => {
-  test('builds plain text m.notice body', () => {
+  test('builds plain text m.text body', () => {
     const body = buildMessageBody('hello', undefined)
-    expect(body.msgtype).toBe('m.notice')
+    expect(body.msgtype).toBe('m.text')
     expect(body.body).toBe('hello')
     expect(body.format).toBeUndefined()
   })
 
-  test('builds HTML m.notice body', () => {
+  test('builds HTML m.text body', () => {
     const body = buildMessageBody('hello', '<b>hello</b>')
-    expect(body.msgtype).toBe('m.notice')
+    expect(body.msgtype).toBe('m.text')
     expect(body.body).toBe('hello')
     expect(body.format).toBe('org.matrix.custom.html')
     expect(body.formatted_body).toBe('<b>hello</b>')
@@ -930,7 +930,7 @@ describe('shouldAutoJoin', () => {
   })
 })
 
-describe('downloadImage', () => {
+describe('downloadMedia', () => {
   const config: Config = {
     homeserverUrl: 'https://matrix.example.com',
     accessToken: 'test-token',
@@ -944,7 +944,7 @@ describe('downloadImage', () => {
     ackReaction: null,
     maxImageSize: 1024, // 1KB for testing
   }
-  const imageEvent: ImageEvent = {
+  const imageEvent: MediaEvent = {
     type: 'image',
     roomId: '!r:x',
     roomName: 'General',
@@ -974,7 +974,7 @@ describe('downloadImage', () => {
       headers: { 'Content-Length': '100' },
     })
 
-    const result = await downloadImage(config, access, imageEvent)
+    const result = await downloadMedia(config, access, imageEvent)
     expect(result.imagePath).toBeTruthy()
     expect(result.imagePath).toContain('photo.png')
     expect(result.content).toContain('[Image: photo.png')
@@ -988,7 +988,7 @@ describe('downloadImage', () => {
       headers: { 'Content-Length': '2048' },
     })
 
-    const result = await downloadImage(config, access, imageEvent)
+    const result = await downloadMedia(config, access, imageEvent)
     expect(result.imagePath).toBeNull()
     expect(result.content).toContain('exceeds size limit')
   })
@@ -996,7 +996,7 @@ describe('downloadImage', () => {
   test('returns fallback on fetch error', async () => {
     global.fetch = async () => { throw new Error('Network error') }
 
-    const result = await downloadImage(config, access, imageEvent)
+    const result = await downloadMedia(config, access, imageEvent)
     expect(result.imagePath).toBeNull()
     expect(result.content).toContain('Image download failed')
     expect(result.content).toContain('Network error')
@@ -1005,7 +1005,7 @@ describe('downloadImage', () => {
   test('returns fallback on non-200 response', async () => {
     global.fetch = async () => new Response('Not Found', { status: 404 })
 
-    const result = await downloadImage(config, access, imageEvent)
+    const result = await downloadMedia(config, access, imageEvent)
     expect(result.imagePath).toBeNull()
     expect(result.content).toContain('Image download failed')
   })
@@ -1017,28 +1017,28 @@ describe('downloadImage', () => {
       throw err
     }
 
-    const result = await downloadImage(config, access, imageEvent)
+    const result = await downloadMedia(config, access, imageEvent)
     expect(result.imagePath).toBeNull()
     expect(result.content).toContain('timed out')
   })
 
   test('handles null filename by deriving from MIME type', async () => {
-    const noFilenameEvent: ImageEvent = { ...imageEvent, filename: null }
+    const noFilenameEvent: MediaEvent = { ...imageEvent, filename: null }
     const imageData = new Uint8Array(50).fill(0xFF)
     global.fetch = async () => new Response(imageData, {
       status: 200,
       headers: { 'Content-Length': '50' },
     })
 
-    const result = await downloadImage(config, access, noFilenameEvent)
+    const result = await downloadMedia(config, access, noFilenameEvent)
     expect(result.imagePath).toContain('image.png')
   })
 
   test('skips download when event.size exceeds maxImageSize', async () => {
-    const oversizedEvent: ImageEvent = { ...imageEvent, size: 2048 }
+    const oversizedEvent: MediaEvent = { ...imageEvent, size: 2048 }
     global.fetch = async () => { throw new Error('fetch should not be called') }
 
-    const result = await downloadImage(config, access, oversizedEvent)
+    const result = await downloadMedia(config, access, oversizedEvent)
     expect(result.imagePath).toBeNull()
     expect(result.content).toContain('exceeds size limit')
   })
@@ -1050,7 +1050,7 @@ describe('downloadImage', () => {
       // No Content-Length header
     })
 
-    const result = await downloadImage(config, access, imageEvent)
+    const result = await downloadMedia(config, access, imageEvent)
     expect(result.imagePath).toBeNull()
     expect(result.content).toContain('exceeds size limit')
   })

@@ -2,7 +2,7 @@ import { describe, expect, test, beforeEach, afterEach } from 'bun:test'
 import { rmSync, mkdirSync, writeFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
-import type { TextEvent, ImageEvent, SyncEvent, ReactionEvent } from './server'
+import type { TextEvent, MediaEvent, SyncEvent, ReactionEvent } from './server'
 import {
   eventToFrame,
   frameToEvent,
@@ -33,7 +33,7 @@ const textEvent: TextEvent = {
   body: 'hello world',
 }
 
-const imageEvent: ImageEvent = {
+const imageEvent: MediaEvent = {
   type: 'image',
   roomId: '!room:example.com',
   roomName: 'Photos',

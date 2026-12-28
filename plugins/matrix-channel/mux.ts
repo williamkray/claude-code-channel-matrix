@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, closeSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { createConnection, createServer, type Socket, type Server as NetServer } from 'node:net'
-import type { TextEvent, ImageEvent, SyncEvent, ReactionEvent } from './server'
+import type { TextEvent, MediaEvent, SyncEvent, ReactionEvent } from './server'
 
 // ── Sync Token Persistence ────────────────────────────
 
@@ -34,7 +34,7 @@ const LOCK_EX = 2
 const LOCK_NB = 4
 const LOCK_UN = 8
 
-const libc = dlopen('libc.so.6', {
+const libc = dlopen(process.platform === 'darwin' ? 'libSystem.B.dylib' : 'libc.so.6', {
   flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
 })
 
@@ -80,9 +80,9 @@ export interface WireTextFrame {
   body: string
 }
 
-export interface WireImageFrame {
+export interface WireMediaFrame {
   v: 1
-  type: 'image'
+  type: 'image' | 'file'
   roomId: string
   roomName: string
   sender: string
@@ -126,7 +126,7 @@ export interface WireTypingFrame {
 
 export type WireFrame =
   | WireTextFrame
-  | WireImageFrame
+  | WireMediaFrame
   | WireReactionFrame
   | WireHeartbeatFrame
   | WireTypingFrame
@@ -148,7 +148,7 @@ export function eventToFrame(event: SyncEvent): WireFrame {
   }
   return {
     v: 1,
-    type: 'image',
+    type: event.type,
     roomId: event.roomId,
     roomName: event.roomName,
     sender: event.sender,
@@ -162,7 +162,7 @@ export function eventToFrame(event: SyncEvent): WireFrame {
   }
 }
 
-export function frameToEvent(frame: WireTextFrame | WireImageFrame): SyncEvent {
+export function frameToEvent(frame: WireTextFrame | WireMediaFrame): SyncEvent {
   if (frame.type === 'text') {
     return {
       type: 'text',
@@ -175,7 +175,7 @@ export function frameToEvent(frame: WireTextFrame | WireImageFrame): SyncEvent {
     }
   }
   return {
-    type: 'image',
+    type: frame.type,
     roomId: frame.roomId,
     roomName: frame.roomName,
     sender: frame.sender,
@@ -232,6 +232,8 @@ export function deserializeFrame(line: string): WireFrame | null {
 // ── Multiplexer Socket Server ─────────────────────────
 
 const HEARTBEAT_INTERVAL_MS = 60_000
+/** sockaddr_un.sun_path minus the NUL: 104 bytes on macOS, 108 on Linux. */
+const MAX_SOCKET_PATH = process.platform === 'darwin' ? 103 : 107
 
 export class MuxServer {
   private channelsDir: string
@@ -253,11 +255,11 @@ export class MuxServer {
     return join(this.channelsDir, SOCKET_FILE)
   }
 
-  /** Returns false if socket path exceeds Unix domain socket limit (~107 bytes on Linux). */
+  /** Returns false if socket path exceeds Unix domain socket limit (MAX_SOCKET_PATH). */
   static validateSocketPath(channelsDir: string): boolean {
     const sockPath = join(channelsDir, SOCKET_FILE)
-    if (sockPath.length > 107) {
-      console.error(`Socket path too long (${sockPath.length} bytes, max 107): ${sockPath}`)
+    if (sockPath.length > MAX_SOCKET_PATH) {
+      console.error(`Socket path too long (${sockPath.length} bytes, max ${MAX_SOCKET_PATH}): ${sockPath}`)
       console.error('Falling back to direct sync mode. Set CLAUDE_CONFIG_DIR to a shorter path.')
       return false
     }

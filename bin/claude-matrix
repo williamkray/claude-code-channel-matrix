@@ -2879,6 +2879,8 @@ def main() -> None:
     check_scope()
     args = sys.argv[1:]
     if args and args[0] in COMMANDS:
+        if sys.platform == "darwin" and PROC == Path("/proc"):  # it could not see running sessions and would start duplicates
+            die(f"'{args[0]}' needs Linux (/proc); on macOS run claude-matrix in the project folder instead")
         return COMMANDS[args[0]](args[1:])
     room_arg, new_room, list_rooms = None, False, False
     rest: list = []

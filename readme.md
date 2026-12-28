@@ -10,7 +10,7 @@ A [Claude Code channel plugin](https://code.claude.com/docs/en/channels-referenc
 
 The plugin runs an MCP server that maintains a long-polling sync loop against the Matrix Client-Server API. On each sync cycle it:
 
-- Forwards incoming `m.text` and `m.image` messages from allowed senders to Claude as channel notifications
+- Forwards incoming text, image, file, audio and video messages from allowed senders to Claude as channel notifications
 - Auto-joins rooms when invited by an allowed user
 - Marks forwarded messages as read (read receipt + fully-read marker) so you can see Claude picked them up
 - Optionally reacts to forwarded messages with a configurable acknowledgment emoji
@@ -20,12 +20,14 @@ The plugin runs an MCP server that maintains a long-polling sync loop against th
 - Renders Claude's Markdown replies as formatted HTML
 - Mirrors subagent activity into Matrix threads via plugin hooks (what ran, which model, and the result)
 
-Claude receives messages tagged with room ID, room name, sender, and event ID, and can respond using two tools:
+Claude receives messages tagged with room ID, room name, sender, and event ID, and can use these tools:
 
-- **reply** — send a message to a Matrix room. Markdown in `text` is rendered to HTML automatically; an explicit `html` argument overrides it
+- **reply** — send a message to a Matrix room. Markdown in `text` is rendered to HTML automatically; an explicit `html` argument overrides it. `files` attaches local files
 - **react** — react to a specific message with an emoji
+- **fetch_messages** — read earlier messages in the room ([history](#files-and-history))
+- **download_attachment** — download a message's attachment again
 
-Both tools return a `matrix.to` permalink to the event (the sent message, or the message reacted to). The MCP instructions tell Claude to end a channel-driven turn with just that link in the terminal instead of repeating the reply, which avoids paying for the same answer twice and lets you click through to the message from your terminal.
+`reply` and `react` return a `matrix.to` permalink to the event (the sent message, or the message reacted to). The MCP instructions tell Claude to end a channel-driven turn with just that link in the terminal instead of repeating the reply, which avoids paying for the same answer twice and lets you click through to the message from your terminal.
 
 ## Prerequisites
 
@@ -307,7 +309,7 @@ Stale prompts (no reaction within one hour) are forgotten, so a late reaction ca
 
 When a message is forwarded to Claude, the bot starts a Matrix typing notification in that room and keeps it alive until Claude replies. This gives you the standard "Claude is typing..." cue in Element (or any Matrix client) for the whole duration of a turn, so long-running tasks no longer look idle while Claude reads files, runs commands, and thinks.
 
-The indicator clears as soon as Claude's reply is sent, and also on a failed reply attempt so it can never get stuck on. A plugin `Stop` hook also clears it when Claude's turn ends, so a turn that finishes with only a reaction, or with no Matrix output at all, doesn't leave the bot "typing". (The hook finds its session's server through `~/.claude/channels/matrix/sessions/<claude pid>.pid` and signals it with `SIGUSR2`; Linux only.) As a backstop, each working session's lease expires after 10 minutes, and Matrix expires the notification automatically after 30 seconds without a refresh.
+The indicator clears as soon as Claude's reply is sent, and also on a failed reply attempt so it can never get stuck on. A plugin `Stop` hook also clears it when Claude's turn ends, so a turn that finishes with only a reaction, or with no Matrix output at all, doesn't leave the bot "typing". (The hook finds its session's server through `~/.claude/channels/matrix/sessions/<claude pid>.pid` and signals it with `SIGUSR2`.) As a backstop, each working session's lease expires after 10 minutes, and Matrix expires the notification automatically after 30 seconds without a refresh.
 
 When multiple Claude Code sessions share a room (several mux clients, or multiple projects threaded into one anchor room), typing is reference-counted across them by the multiplexer owner. The indicator turns on when the first session starts working and turns off only when the last one finishes, so one session replying never clears another session's still-running turn.
 
@@ -374,6 +376,20 @@ Or in `access.json`:
   "maxImageSize": 5242880
 }
 ```
+
+## Files and history
+
+- **Receiving:** files, audio and video from allowed users are saved under `/tmp/claude-matrix-images` and Claude gets the path. They are deleted after an hour, or when the session ends; `download_attachment` fetches one again.
+- **Sending:** `reply` takes up to 10 `files`. They must be inside the session's working directory (symlinks are resolved), and `.git`, `.env*` and the channel's own state are always refused. All paths are checked before anything is sent.
+- **History:** `fetch_messages` returns up to 50 messages at a time, with a token for older ones. In thread mode it reads this session's thread only. Messages from anyone not on the allowlist are left out.
+- **Scope:** when `MATRIX_ROOM_IDS` or thread mode is set, files and history work only in those rooms.
+- **Size limit:** 50MB each way. Change it with `MATRIX_MAX_FILE_SIZE` (bytes). Images received keep their own [limit](#image-size-limit). Your homeserver may have a lower upload limit.
+
+## macOS
+
+The plugin and plain `claude-matrix` (one room per project) work on macOS. The session management commands (`spawn`, `status`, `restart`, `daemon`, ...) read `/proc` and are refused there.
+
+To keep state apart from another Matrix plugin that uses `~/.claude/channels/matrix`, set `MATRIX_CHANNELS_DIR` before starting `claude-matrix`.
 
 ## Process lifecycle
 

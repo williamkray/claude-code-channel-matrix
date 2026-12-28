@@ -7,6 +7,8 @@ description: Configure Matrix channel credentials (homeserver URL, access token,
 
 Set up the Matrix bot credentials for the channel plugin.
 
+The state directory is `$MATRIX_CHANNELS_DIR` if that is set, otherwise `~/.claude/channels/matrix`. Check the variable first, and use that directory wherever `~/.claude/channels/matrix` appears below.
+
 ## Usage
 
 The user provides: `/matrix:configure <homeserver_url> <access_token>`
@@ -25,7 +27,7 @@ If arguments are missing, ask the user to provide them:
 
 1. Create the directory `~/.claude/channels/matrix/` if it doesn't exist:
    ```bash
-   mkdir -p ~/.claude/channels/matrix
+   mkdir -p "${MATRIX_CHANNELS_DIR:-$HOME/.claude/channels/matrix}"
    ```
 
 2. Validate the homeserver URL has a protocol scheme. If it does not start with `https://` or `http://`, prepend `https://`.
