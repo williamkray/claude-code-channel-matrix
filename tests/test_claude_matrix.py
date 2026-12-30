@@ -3352,6 +3352,184 @@ class TestSpinnerBusy(unittest.TestCase):
         self.assertEqual(self.C(screen("", mid="✻ Pondered for 5s\n")), "idle")
 
 
+class TestAutoTrust(Base):
+    TRUST_NO = "Quick safety check\n \u276f No, exit\n   Yes, I trust this folder\n enter to confirm"
+    TRUST_YES = "Quick safety check\n   No, exit\n \u276f Yes, I trust this folder\n enter to confirm"
+    NUM_NO = " \u276f 1. No, exit\n   2. Yes, I trust this folder"
+    NUM_YES = "   1. No, exit\n \u276f 2. Yes, I trust this folder"
+    READY = "Channels (experimental)"
+
+    def setUp(self):
+        super().setUp()
+        self.clock = [0.0]
+
+        def sleep(x):
+            self.clock[0] += x
+        self.patch(cm.time, "sleep", sleep)
+        self.patch(cm.time, "monotonic", lambda: self.clock[0])
+        self.keys = []
+
+    def tmux_seq(self, screens):
+        it = iter(screens)
+        last = [screens[-1]]
+
+        def fake(*a, check=True):
+            if a[0] == "send-keys":
+                self.keys.append(a[-1])
+                return CP("")
+            if a[0] == "capture-pane":
+                try:
+                    last[0] = next(it)
+                except StopIteration:
+                    pass
+                return CP(last[0])
+            return CP("")
+        self.patch(cm, "tmux", fake)
+
+    def run_wait(self, screens, auto_trust):
+        self.tmux_seq(screens)
+        return cm.wait_ready("%1", "l", Path("/x"), False, auto_trust)
+
+    def test_trust_answered_when_allowed(self):
+        # poll shows the prompt on No; answer: look (No) -> Down -> look (Yes) -> Enter; then the banner.
+        out = self.run_wait([self.TRUST_NO, self.TRUST_NO, self.TRUST_YES, self.READY], True)
+        self.assertEqual(out, "ready")
+        self.assertEqual(self.keys, ["Down", "Enter"])
+
+    def test_numbered_layout(self):
+        out = self.run_wait([self.NUM_NO, self.NUM_NO, self.NUM_YES, self.READY], True)
+        self.assertEqual(out, "ready")
+        self.assertEqual(self.keys, ["Down", "Enter"])
+
+    def test_menu_already_on_yes_gets_enter_only(self):
+        out = self.run_wait([self.TRUST_YES, self.TRUST_YES, self.READY], True)
+        self.assertEqual(out, "ready")
+        self.assertEqual(self.keys, ["Enter"])  # a blind Down would move the cursor to "No, exit"
+
+    def test_selection_never_lands_on_yes(self):
+        out = self.run_wait([self.TRUST_NO, self.TRUST_NO, self.TRUST_NO], True)
+        self.assertEqual(out, "trust")
+        self.assertEqual(self.keys, ["Down"])  # no Enter: never confirm "No, exit"
+
+    def test_broader_trust_options_are_refused(self):
+        for variant in (
+            " \u276f Yes, I trust this folder and its repository\n   No, exit",
+            "This folder says it's in a worktree of: /x\n \u276f Yes, I trust this folder\n   No, exit",
+            "Trust repo and home folder:\n \u276f Yes, I trust this folder\n   No, exit",
+            "   No, exit\n \u276f Yes, I trust this folder\n   Yes, trust every listed worktree",
+        ):
+            self.keys.clear()
+            self.assertEqual(self.run_wait([variant, variant], True), "trust", variant)
+            self.assertEqual(self.keys, [], variant)
+
+    def test_two_cursors_or_extra_options_refused(self):
+        two = " \u276f No, exit\n \u276f Yes, I trust this folder"
+        self.assertEqual(self.run_wait([two, two], True), "trust")
+        extra = " \u276f Yes, I trust this folder\n   No, exit\n   Maybe later"
+        self.assertIsNotNone(cm.trust_menu(extra))  # unknown extra lines are ignored; the two labels decide
+        self.assertEqual(self.keys, [])
+
+    def test_trust_left_to_human_when_not_allowed(self):
+        out = self.run_wait([self.TRUST_NO], False)
+        self.assertEqual(out, "trust")
+        self.assertEqual(self.keys, [])
+
+    def test_answered_only_once_and_grace_period(self):
+        # after Enter the dialog is still drawn for a while: keep waiting, press nothing more, then report
+        out = self.run_wait([self.TRUST_NO, self.TRUST_NO, self.TRUST_YES, self.TRUST_YES], True)
+        self.assertEqual(out, "trust")
+        self.assertEqual(self.keys, ["Down", "Enter"])
+        self.assertGreaterEqual(self.clock[0], 10)  # waited out the grace period before reporting
+
+    def test_slow_teardown_still_reaches_ready(self):
+        out = self.run_wait([self.TRUST_NO, self.TRUST_NO, self.TRUST_YES, self.TRUST_YES, self.TRUST_YES, self.READY], True)
+        self.assertEqual(out, "ready")
+        self.assertEqual(self.keys, ["Down", "Enter"])
+
+    def test_other_callers_do_not_auto_trust(self):
+        calls = []
+        self.patch(cm, "wait_ready", lambda pane, label, project, cont, auto_trust=False: calls.append(auto_trust) or "ready")
+        self.patch(cm, "launch_window", lambda *a, **k: ("@1", "%1", "0:x"))
+        self.patch(cm.shutil, "which", lambda n: "/bin/tmux")
+        self.patch(cm, "pick_tmux_session", lambda s=None: "0")
+        self.patch(cm, "cleanup_stale_windows", lambda p: None)
+        self.patch(cm, "register", lambda *a, **k: None)
+        self.patch(cm, "find_running", lambda p: None)
+        proj = self.tmp / "p"
+        proj.mkdir()
+        cm.do_spawn(proj)  # default (restart/up/recover style)
+        cm.do_spawn(proj, cont=True)
+        cm.do_spawn(proj, auto_trust=True)
+        self.assertEqual(calls, [False, False, True])
+
+    def make_project(self):
+        root = self.tmp / "code"
+        proj = root / "p"
+        (proj / ".git").mkdir(parents=True)
+        (self.chan / "daemon-settings.json").write_text(json.dumps({"spawn_roots": [str(root)]}))
+        return root, proj
+
+    def test_settings(self):
+        f = self.chan / "daemon-settings.json"
+        root, proj = self.make_project()
+        outside = self.tmp / "out"
+        outside.mkdir()
+        self.assertTrue(cm.auto_trust_ok(proj))
+        self.assertFalse(cm.auto_trust_ok(outside))  # outside spawn_roots: never
+        self.assertFalse(cm.auto_trust_ok(root))  # the root itself is not a project
+        f.write_text(json.dumps({"spawn_roots": [str(root)], "auto_trust": False}))
+        self.assertFalse(cm.auto_trust_ok(proj))
+        f.write_text(json.dumps({"spawn_roots": [str(root)], "auto_trust": "yes"}))
+        self.assertFalse(cm.auto_trust_ok(proj))  # only a real true/absent key enables
+        f.write_bytes(b"\xff not json")
+        self.assertFalse(cm.auto_trust_enabled())  # corrupt file fails closed
+        f.unlink()
+        self.assertTrue(cm.auto_trust_enabled())  # no file: default on
+
+    def test_executable_project_config_blocks_auto_trust(self):
+        root, proj = self.make_project()
+        self.assertIsNone(cm.auto_trust_block_reason(proj))
+        (proj / ".mcp.json").write_text("{}")
+        self.assertIn(".mcp.json", cm.auto_trust_block_reason(proj))
+        (proj / ".mcp.json").unlink()
+        (proj / ".claude").mkdir()
+        (proj / ".claude" / "settings.local.json").write_text(json.dumps({"permissions": {"allow": ["Bash"]}}))
+        self.assertIsNone(cm.auto_trust_block_reason(proj))  # permissions-only settings are fine
+        (proj / ".claude" / "settings.json").write_text(json.dumps({"hooks": {}}))
+        self.assertIn("hooks", cm.auto_trust_block_reason(proj))
+        (proj / ".claude" / "settings.json").write_text("{not json")
+        self.assertIn("unreadable", cm.auto_trust_block_reason(proj))
+        (proj / ".claude" / "settings.json").unlink()
+        (proj / ".claude" / "hooks").mkdir()
+        self.assertIn("hooks", cm.auto_trust_block_reason(proj))
+        (proj / ".claude" / "hooks").rmdir()
+        (proj / ".git" / "config").write_text("[core]\n\thooksPath = /tmp/x\n")
+        self.assertIn("core.hookspath", cm.auto_trust_block_reason(proj))
+        (proj / ".git" / "config").write_text("[core]\n\tfsmonitor = x\n")
+        self.assertIn("core.fsmonitor", cm.auto_trust_block_reason(proj))
+        (proj / ".git" / "config").write_text("[remote \"origin\"]\n\turl = git@x:y\n")
+        self.assertIsNone(cm.auto_trust_block_reason(proj))
+        import shutil as _sh
+        _sh.rmtree(proj / ".git")
+        (proj / ".git").write_text("gitdir: /elsewhere/.git/worktrees/x\n")
+        self.assertIn("worktree", cm.auto_trust_block_reason(proj))
+
+    def test_spawn_passes_auto_trust_and_reports_block(self):
+        seen = []
+        self.patch(cm, "do_spawn", lambda project, **k: seen.append(k.get("auto_trust", False)) or "trust")
+        self.patch(cm.shutil, "which", lambda n: "/bin/tmux")
+        self.patch(cm, "project_dir", lambda d=None: d)
+        root, proj = self.make_project()
+        (proj / ".mcp.json").write_text("{}")
+        out, err, code = run_out(cm.spawn, [str(proj)])
+        self.assertEqual(seen, [False])
+        self.assertIn("not auto-trusting", err)
+        self.assertIn(".mcp.json", err)
+        (proj / ".mcp.json").unlink()
+        run_out(cm.spawn, [str(proj)])
+        self.assertEqual(seen, [False, True])
+
+
 class TestSpawnRoots(Base):
     def setUp(self):
         super().setUp()

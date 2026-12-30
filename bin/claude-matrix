@@ -31,7 +31,8 @@ Usage:
   spawn        start a claude-matrix session for <dir> in a new detached tmux window
                (--create: mkdir + git init if missing; --prompt: opening message;
                --force: skip the already-running check). The dev-channels prompt is
-               auto-accepted; the workspace trust prompt is left for a human.
+               auto-accepted; the workspace trust prompt too when the folder is under spawn_roots
+               (daemon-settings.json auto_trust, default on), otherwise it is left for a human.
                Spawned sessions are recorded in the registry (registry.json).
 
   <dir|name>   a path (contains "/" or starts with "~" or "."), or the basename of a
@@ -688,6 +689,67 @@ def spawn_roots() -> list:
     return out
 
 
+def auto_trust_enabled() -> bool:
+    """`auto_trust` in daemon-settings.json (default on): `spawn` may answer the workspace trust prompt itself, but
+    only for folders under spawn_roots (see auto_trust_ok). An unreadable/corrupt file or a non-true value => off."""
+    try:
+        data = json.loads((CHANNELS_DIR / "daemon-settings.json").read_bytes())
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("auto_trust", True) is True
+
+
+RISKY_SETTINGS_KEYS = ("hooks", "mcpServers", "enabledMcpjsonServers", "enableAllProjectMcpServers", "apiKeyHelper",
+                       "statusLine", "otelHeadersHelper", "env")
+RISKY_GIT_CONFIG = ("core.fsmonitor", "core.hookspath", "core.sshcommand")
+
+
+def auto_trust_block_reason(project: Path):
+    """None when `spawn` may answer the trust prompt for this folder, else a short reason. Trust lets the folder's
+    project settings, hooks and MCP servers run, so folders that carry executable config (or that claim to be a
+    worktree/submodule of something elsewhere) are left for a human."""
+    if not auto_trust_enabled():
+        return "auto_trust is off"
+    if not under_spawn_roots(project):
+        return "outside spawn_roots"
+    try:
+        if (project / ".mcp.json").exists():
+            return "has .mcp.json"
+        if (project / ".claude" / "hooks").exists():
+            return "has .claude/hooks"
+        for name in ("settings.json", "settings.local.json"):
+            f = project / ".claude" / name
+            if not f.exists():
+                continue
+            try:
+                data = json.loads(f.read_bytes())
+            except ValueError:
+                return f"unreadable .claude/{name}"
+            if not isinstance(data, dict):
+                return f"unreadable .claude/{name}"
+            risky = [k for k in RISKY_SETTINGS_KEYS if k in data]
+            if risky:
+                return f".claude/{name} sets {', '.join(risky)}"
+        git = project / ".git"
+        if git.is_file():
+            return ".git is a file (worktree/submodule)"
+        cfg = git / "config"
+        if cfg.is_file():
+            text = cfg.read_text(errors="replace").lower()
+            for key in RISKY_GIT_CONFIG:
+                if re.search(r"^\s*" + key.split(".", 1)[1] + r"\s*=", text, re.M):
+                    return f"git config sets {key}"
+    except OSError as e:
+        return f"unreadable project config ({e})"
+    return None
+
+
+def auto_trust_ok(project: Path) -> bool:
+    return auto_trust_block_reason(project) is None
+
+
 def under_spawn_roots(d: Path) -> bool:
     for root in spawn_roots():
         try:
@@ -1062,9 +1124,64 @@ def launch_window(project: Path, session: str, extra, prompt, cont: bool):
     return wid, pane, f"{session}:{project.name} ({pane})"
 
 
-def wait_ready(pane: str, label: str, project: Path, cont: bool) -> str:
+TRUST_YES = "Yes, I trust this folder"
+TRUST_NO = "No, exit"
+
+
+def trust_menu(text: str):
+    """Parse the plain two-option workspace trust menu from a capture: (selected_label, labels) or None when the
+    screen is anything else (extra options such as "...and its repository", worktree/home-folder variants,
+    several cursors). Labels are matched EXACTLY after stripping the cursor and any "1." numbering."""
+    plain = ANSI_RE.sub("", text)
+    low = plain.lower()
+    if any(w in low for w in ("worktree", "repository", "home folder")):
+        return None
+    labels, selected = [], []
+    for line in plain.splitlines():
+        m = re.match(r"^\s*(\u276f)?\s*(?:\d+\.\s*)?(.+?)\s*$", line)
+        if not m or m.group(2) not in (TRUST_YES, TRUST_NO):
+            continue
+        labels.append(m.group(2))
+        if m.group(1):
+            selected.append(m.group(2))
+    if sorted(labels) != sorted([TRUST_YES, TRUST_NO]) or len(selected) != 1:
+        return None
+    return selected[0], labels
+
+
+def answer_trust_prompt(pane: str) -> bool:
+    """Confirm "Yes, I trust this folder" only on the exact two-option menu: read the selection first, move off
+    "No, exit" with Down only if needed, wait until the Yes line is really selected, then Enter. Never uses digit
+    shortcuts. Returns False (leaving the prompt for a human) on any other screen or if the selection never lands."""
+    def look():
+        cap = tmux("capture-pane", "-p", "-t", pane, check=False)
+        return trust_menu(cap.stdout) if cap.returncode == 0 else None
+    time.sleep(0.5)  # let the dialog finish drawing and start reading keys (a Down sent at first paint was once lost)
+    menu = look()
+    if menu is None:
+        return False
+    if menu[0] == TRUST_NO:
+        tmux("send-keys", "-t", pane, "Down", check=False)
+        for _ in range(25):  # up to ~5 s for the redraw
+            time.sleep(0.2)
+            menu = look()
+            if menu is None:
+                return False
+            if menu[0] == TRUST_YES:
+                break
+        else:
+            return False
+    if menu[0] != TRUST_YES:
+        return False
+    tmux("send-keys", "-t", pane, "Enter", check=False)
+    return True
+
+
+def wait_ready(pane: str, label: str, project: Path, cont: bool, auto_trust: bool = False) -> str:
     """Poll the new pane: 'ready' | 'trust' | 'timeout' | 'noconv'."""
     sent_enter = False
+    sent_trust = False
+    trust_sent_at = 0.0
     text = ""
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
@@ -1077,6 +1194,12 @@ def wait_ready(pane: str, label: str, project: Path, cont: bool) -> str:
         if cont and "No conversation found to continue" in text and not claude_in_pane(pane):
             return "noconv"
         if "Yes, I trust this folder" in text:
+            if auto_trust and not sent_trust and answer_trust_prompt(pane):
+                sent_trust = True
+                trust_sent_at = time.monotonic()
+                continue
+            if sent_trust and time.monotonic() - trust_sent_at < 10:
+                continue  # we answered; give Claude a moment to tear the dialog down before reporting anything
             print(f"claude-matrix: {label} is waiting on the workspace trust prompt for {project}; answer it in tmux")
             return "trust"
         if "I am using this for local development" in text and not sent_enter:
@@ -1097,7 +1220,7 @@ def wait_ready(pane: str, label: str, project: Path, cont: bool) -> str:
 
 
 def do_spawn(project: Path, *, prompt=None, tmux_session=None, extra=(), force=False, cont=False,
-             clear_attention=True) -> str:
+             clear_attention=True, auto_trust=False) -> str:
     """Start a session for project in a new tmux window. Returns 'ready' | 'trust' | 'timeout'.
 
     Every explicit start clears the registry `attention` flag. `_recover` is the one starter
@@ -1118,12 +1241,12 @@ def do_spawn(project: Path, *, prompt=None, tmux_session=None, extra=(), force=F
         cleanup_stale_windows(project)
         wid, pane, label = launch_window(project, session, extra, prompt, cont)
         register(project, session, extra, clear=("attention",) if clear_attention else ())
-        outcome = wait_ready(pane, label, project, cont)
+        outcome = wait_ready(pane, label, project, cont, auto_trust)
         if outcome == "noconv":
             print(f"claude-matrix: no previous conversation in {project}; starting fresh", file=sys.stderr)
             tmux("kill-window", "-t", wid, check=False)
             wid, pane, label = launch_window(project, session, extra, prompt, False)
-            outcome = wait_ready(pane, label, project, False)
+            outcome = wait_ready(pane, label, project, False, auto_trust)
     return outcome
 
 
@@ -1180,7 +1303,12 @@ def spawn(args: list) -> None:
         if r.returncode != 0:
             die(f"git init failed in {d}: {r.stderr.strip()}")
         print(f"claude-matrix: created {d}", file=sys.stderr)
-    outcome = do_spawn(project_dir(d), prompt=prompt, tmux_session=tmux_session, extra=extra, force=force)
+    pd = project_dir(d)
+    why_not = auto_trust_block_reason(pd)
+    outcome = do_spawn(pd, prompt=prompt, tmux_session=tmux_session, extra=extra, force=force,
+                       auto_trust=why_not is None)
+    if outcome == "trust" and why_not:
+        print(f"claude-matrix: not auto-trusting {pd}: {why_not}", file=sys.stderr)
     if outcome == "timeout":
         sys.exit(1)  # the window exists but never became ready (details were printed above)
 
