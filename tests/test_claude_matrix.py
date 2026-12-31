@@ -1988,6 +1988,7 @@ class TestLaunchCmd(Base):
     def test_server_instructions_cover_silent_turn_reminder(self):
         src = (Path(SCRIPT).parent.parent / "plugins/matrix-channel/server.ts").read_text(errors="replace")
         self.assertIn("heard from you in a while", src)
+        self.assertIn("never end a turn with only an untracked nohup", src)  # idle sessions are not woken for it
         self.assertIn("Call reply with files anyway", src)  # stale saved tool definitions on --continue
         self.assertIn("select:mcp__plugin_matrix_matrix__reply", src)  # deferred tools must be loaded before the first reply
         self.assertIn("text printed only in the terminal never reaches the user", src)
